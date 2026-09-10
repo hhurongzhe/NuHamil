@@ -266,7 +266,7 @@ contains
       this%zr = 0
       this%reduced_matrix_element = .false.
       this%channel_restriction=.true.
-    case('kinetic','Kinetic','hopot','HOpot', "HCM", "HOHamil", &
+    case('kinetic','Kinetic','hopot','HOpot', "HCM", "Hcm", "HOHamil", &
           &"T_l0", "T_radial", "T_Gj", "T_Gl", 'R2','r2', 'PCM0', 'Rp2so', 'Rp2', 'Rp4')
       this%jr = 0
       this%pr = 1
@@ -710,7 +710,7 @@ contains
       this%reduced_matrix_element = .false.
       this%channel_restriction = .true.
     case('kinetic','Kinetic','hopot','HOpot','R2','r2',&
-          &"HOHamil", "T_l0", "T_radial","T_Gj", "T_Gl", "PCM0", "HCM")
+          &"HOHamil", "T_l0", "T_radial","T_Gj", "T_Gl", "PCM0", "HCM", "Hcm")
       this%jr = 0
       this%pr = 1
       this%tr = 0
@@ -1739,6 +1739,17 @@ contains
       if(z1 /= z2) return
       r = (dble(2*Ncm1 + Lcm1) + 1.5d0) * parameters%hw * sqrt(dble(2*jr1+1))
       return
+    case("Hcm")
+      if(Ncm1 /= Ncm2) return
+      if(Lcm1 /= Lcm2) return
+      if(n1 /= n2) return
+      if(l1 /= l2) return
+      if(s1 /= s2) return
+      if(jr1 /= jr2) return
+      if(j1 /= j2) return
+      if(z1 /= z2) return
+      r = (dble(2*Ncm1 + Lcm1) + 1.5d0) * parameters%hw
+      return
     end select
   end function get_two_body_me_pn_cm
 
@@ -2105,6 +2116,17 @@ contains
       if(j1 /= j2) return
       if(t1 /= t2) return
       r = (dble(2*Ncm1 + Lcm1) + 1.5d0) * parameters%hw * sqrt(dble(2*jr1+1))
+      return
+    case("Hcm")
+      if(Ncm1 /= Ncm2) return
+      if(Lcm1 /= Lcm2) return
+      if(n1 /= n2) return
+      if(l1 /= l2) return
+      if(s1 /= s2) return
+      if(jr1 /= jr2) return
+      if(j1 /= j2) return
+      if(t1 /= t2) return
+      r = (dble(2*Ncm1 + Lcm1) + 1.5d0) * parameters%hw
       return
     end select
   end function get_two_body_me_iso_cm

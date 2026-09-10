@@ -91,10 +91,13 @@ contains
     type(NNForceHOIsospin) :: vnn_bare_relspin, vnn_sub_relspin, U_bare_relspin, U_sub_relspin
     type(ThreeBodyJacOpChanIso) :: T_jac, vnn_jac, vnn_sub_jac, Generator
     type(NNNForceIsospin) :: v3n_jac
-    type(DMat) :: h
+    type(DMat) :: h, h_reference
     type(InputParameters) :: input
     type(EigenSolSymD) :: diag
-    integer :: ndim
+    real(8), allocatable :: flow_lambdas(:)
+    real(8) :: alpha_start
+    integer :: ndim, ilambda
+    logical :: cache_flow
     type(sys) :: s
 
 
@@ -122,7 +125,6 @@ contains
     call vnn_sub_relspin%fin()
     call U_bare_relspin%fin()
     call U_sub_relspin%fin()
-    call relspin%fin()
 
     call kin_rel%init(rel,rel,s%str('kinetic'))
     call kin_rel%set()
@@ -153,7 +155,24 @@ contains
       case default
         Generator = set_srg_generator( jac, params%srg_generator )
       end select
-      call three_body_srg_evolution(h, Generator, U%DMat, params%lambda, params%Nmax_srg_edge)
+      cache_flow = .false.
+      if(allocated(params%cached_lambdas)) cache_flow = size(params%cached_lambdas) > 0
+      if(cache_flow) then
+        call get_flow_lambdas(params%lambda, params%cached_lambdas, flow_lambdas)
+        h_reference = h
+        alpha_start = 0.d0
+        do ilambda = 1, size(flow_lambdas)
+          call three_body_srg_evolution(h, Generator, U%DMat, flow_lambdas(ilambda), &
+              & params%Nmax_srg_edge, alpha_start, h_reference)
+          if(abs(flow_lambdas(ilambda) - params%lambda) > 1.d-10) then
+            call cache_srg_point(flow_lambdas(ilambda), h, U%DMat)
+          end if
+        end do
+        call h_reference%fin()
+        deallocate(flow_lambdas)
+      else
+        call three_body_srg_evolution(h, Generator, U%DMat, params%lambda, params%Nmax_srg_edge)
+      end if
     end if
     this%DMat = h - T_jac%DMat - vnn_sub_jac%DMat
     call v3n_jac%fin()
@@ -164,16 +183,102 @@ contains
     call kin_rel%fin()
     call vnn_bare_rel%fin()
     call vnn_sub_rel%fin()
+    call relspin%fin()
     call rel%fin()
+  contains
+    subroutine cache_srg_point(lambda_cached, h_cached, u_cached)
+      real(8), intent(in) :: lambda_cached
+      type(DMat), intent(in) :: h_cached, u_cached
+      type(InputParameters) :: cached_input
+      type(NNForceHOIsospin) :: vnn_cached_relspin, U_cached_relspin
+      type(TwoBodyRelOpIso) :: vnn_cached_rel
+      type(ThreeBodyJacOpChanIso) :: vnn_cached_jac, ut_cached
+      type(NNNForceIsospin) :: v3_cached
+      type(str) :: fv_cached, fut_cached
+      integer :: cached_unit = 302
+
+      call ut_cached%init(jac, jac, s%str('UT'))
+      fv_cached = ut_cached%GetFileName(jac,params%hw,s%str('NNNint'),params%genuine_3bf, params%regulator, &
+          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
+          & lambda_cached, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
+          & params%path_to_tmp_dir)
+      fut_cached = ut_cached%GetFileName(jac,params%hw,s%str('UT'),params%genuine_3bf, params%regulator, &
+          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
+          & lambda_cached, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
+          & params%path_to_tmp_dir)
+
+      if(.not. s%isfile(fv_cached)) then
+        cached_input = params
+        cached_input%lambda = lambda_cached
+        call vnn_cached_relspin%init(relspin)
+        call U_cached_relspin%init(relspin)
+        call vnn_cached_relspin%SetNNForceHOIsospin(U_cached_relspin, cached_input)
+        call vnn_cached_rel%init(rel, rel, s%str('NNint'))
+        call vnn_cached_rel%SetTwoBodyScalarSpinBreaking(vnn_cached_relspin)
+        call vnn_cached_jac%init(jac, jac, s%str('NNint'))
+        call vnn_cached_jac%set(vnn_cached_rel)
+        call v3_cached%init(jac, jac, s%str('NNNint'))
+        v3_cached%DMat = h_cached - T_jac%DMat - vnn_cached_jac%DMat
+        open(cached_unit,file=fv_cached%val,status='replace',form='unformatted',access='stream')
+        call v3_cached%writef(cached_unit)
+        close(cached_unit)
+        call v3_cached%fin()
+        call vnn_cached_jac%fin()
+        call vnn_cached_rel%fin()
+        call vnn_cached_relspin%fin()
+        call U_cached_relspin%fin()
+      end if
+
+      if(.not. s%isfile(fut_cached)) then
+        ut_cached%DMat = u_cached
+        open(cached_unit,file=fut_cached%val,status='replace',form='unformatted',access='stream')
+        call ut_cached%writef(cached_unit)
+        close(cached_unit)
+      end if
+      call ut_cached%fin()
+    end subroutine cache_srg_point
   end subroutine set_nnn_force_ho_isospin
 
-  subroutine three_body_srg_evolution(h, gen, U, lambda, Nmax_srg_edge)
+  subroutine get_flow_lambdas(lambda_final, cached_lambdas, flow_lambdas)
+    real(8), intent(in) :: lambda_final, cached_lambdas(:)
+    real(8), allocatable, intent(out) :: flow_lambdas(:)
+    real(8), allocatable :: work(:)
+    real(8) :: tmp
+    integer :: i, j, n
+
+    allocate(work(size(cached_lambdas) + 1))
+    work(:size(cached_lambdas)) = cached_lambdas
+    work(size(work)) = lambda_final
+    do i = 1, size(work) - 1
+      do j = i + 1, size(work)
+        if(work(j) > work(i)) then
+          tmp = work(i)
+          work(i) = work(j)
+          work(j) = tmp
+        end if
+      end do
+    end do
+    n = 1
+    do i = 2, size(work)
+      if(abs(work(i) - work(n)) > 1.d-10) then
+        n = n + 1
+        work(n) = work(i)
+      end if
+    end do
+    allocate(flow_lambdas(n))
+    flow_lambdas = work(:n)
+    deallocate(work)
+  end subroutine get_flow_lambdas
+
+  subroutine three_body_srg_evolution(h, gen, U, lambda, Nmax_srg_edge, alpha_start, h_reference)
     use MyLibrary, only: hc, m_proton, m_neutron
     use renormalization, only: SRGSolver
     type(DMat), intent(inout) :: h, U
     type(ThreeBodyJacOpChanIso), intent(in) :: gen
     integer, intent(in) :: Nmax_srg_edge
     real(8), intent(in) :: lambda
+    real(8), intent(inout), optional :: alpha_start
+    type(DMat), intent(in), optional :: h_reference
     type(ThreeBodyJacIsoChan), pointer :: ms
     real(8) :: lc, alpha
     type(SRGSolver) :: sol
@@ -202,10 +307,11 @@ contains
 
     call sol%init(h, 'Hflow')
     !call sol%init(h, 'Hflow', atol=1.d-6, rtol=1.d-7)
-    if(n_zero==0) call sol%SRGFlow(h, gen%DMat, alpha)
-    if(n_zero> 0) call sol%SRGFlow(h, gen%DMat, alpha, rhs_zero_term)
+    if(n_zero==0) call sol%SRGFlow(h, gen%DMat, alpha, alpha_start=alpha_start, h_reference=h_reference)
+    if(n_zero> 0) call sol%SRGFlow(h, gen%DMat, alpha, rhs_zero_term, alpha_start, h_reference)
     h = sol%h
     U = sol%U
+    if(present(alpha_start)) alpha_start = alpha
     call sol%fin()
     call diag%init(h)
     call diag%DiagSym(h)

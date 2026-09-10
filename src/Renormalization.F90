@@ -60,15 +60,17 @@ contains
     call this%H%fin()
   end subroutine finsrg
 
-  subroutine SRGFlow(this, Hin, Gen, alpha, rhs_zero_index)
+  subroutine SRGFlow(this, Hin, Gen, alpha, rhs_zero_index, alpha_start, h_reference)
     class(SRGSolver), intent(inout) :: this
     type(DMat), intent(in) :: Hin, Gen
     real(8), intent(inout) :: alpha
     integer(4), intent(in), optional :: rhs_zero_index(:)
+    real(8), intent(in), optional :: alpha_start
+    type(DMat), intent(in), optional :: h_reference
 
     select case(this%mode)
     case("HFlow", "Hflow")
-      call SRGHflow(this, Hin, Gen, alpha)
+      call SRGHflow(this, Hin, Gen, alpha, alpha_start, h_reference)
     case("ModifiedHFlow", "ModifiedHflow")
       call ModifiedSRGHflow(this, Hin, Gen, alpha, rhs_zero_index)
     case("OmegaFlow", "Omegaflow")
@@ -80,13 +82,15 @@ contains
     end select
   end subroutine SRGFlow
 
-  subroutine SRGHflow(this, Hin, Gen, alpha)
+  subroutine SRGHflow(this, Hin, Gen, alpha, alpha_start, h_reference)
     use dvode_f90_m, only: set_opts, get_stats, release_arrays, vode_opts, dvode_f90
     class(SRGSolver), intent(inout) :: this
     type(DMat), intent(in) :: Hin, Gen
+    type(DMat), intent(in), optional :: h_reference
     type(DMat) :: eta, rhs
     type(EigenSolSymD) :: sbare, seff
     real(8), intent(inout) :: alpha
+    real(8), intent(in), optional :: alpha_start
     real(8), allocatable :: vec_evolution(:)
     real(8) :: start_point, prod
     integer :: itask, istate, n_ode, i, j
@@ -104,6 +108,7 @@ contains
     allocate(vec_evolution(n_ode))
     this%H = Hin
     start_point = 0.d0
+    if(present(alpha_start)) start_point = alpha_start
     !$omp parallel
     !$omp do private(i, j)
     do i = 1, n
@@ -135,8 +140,13 @@ contains
     deallocate(vec_evolution)
     call eta%fin(); call rhs%fin()
 
-    call sbare%init(hin)
-    call sbare%DiagSym(hin)
+    if(present(h_reference)) then
+      call sbare%init(h_reference)
+      call sbare%DiagSym(h_reference)
+    else
+      call sbare%init(hin)
+      call sbare%DiagSym(hin)
+    end if
     call seff%init(this%h)
     call seff%DiagSym(this%h)
     do i = 1, n

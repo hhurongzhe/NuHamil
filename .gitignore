@@ -1,0 +1,4 @@
+exe/*.exe
+mod/
+obj/
+.DS_Store

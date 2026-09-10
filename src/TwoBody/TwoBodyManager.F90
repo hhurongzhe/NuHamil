@@ -116,7 +116,8 @@ contains
         cycle
       end if
 
-      if(s%find(params%Operators(i), s%str("L5_2B")) .or. &
+      if(params%Operators(i)%val == "Hcm" .or. &
+          & s%find(params%Operators(i), s%str("L5_2B")) .or. &
           & s%find(params%Operators(i), s%str("Tel5_2B")) .or. &
           & s%find(params%Operators(i), s%str("Tmag5_2B")) .or. &
           & s%find(params%Operators(i), s%str("L_2B")) .or. &

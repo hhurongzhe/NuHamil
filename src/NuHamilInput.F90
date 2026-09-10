@@ -5,6 +5,7 @@
 ! hw: real, HO frequency parameter in the unit of MeV.
 ! renorm: character, how to renormalize interactions. One can choose 'bare', 'srg', or 'vlowk'.
 ! lambda: real, renormalization scale parameter in the unit of fm-1.
+! cached_lambdas: character, comma-separated SRG scales to cache during a rank-3 HO-space evolution.
 ! N2max: integer, Nmax truncation for the NN, i.e., max(2n+l).
 ! jmax2: integer, maximum total angular momentum in the two-body relative coordinate.
 ! NMesh2: integer, number of mesh points used in the relative NN calculations.
@@ -106,6 +107,7 @@ module NuHamilInput
     real(8) :: hw ! \hbar\omega value unit of MeV
     type(str) :: renorm ! renormalization method bare/srg/vlowk/ls are available
     real(8) :: lambda ! momentum cutoff scale in unit of fm-1
+    real(8), allocatable :: cached_lambdas(:) ! intermediate rank-3 SRG scales to cache
     integer :: particle_rank ! number of particles
 
     ! two-body system
@@ -215,6 +217,7 @@ contains
     real(8) :: hw = 20.d0
     character(256) :: renorm = 'bare'
     real(8) :: lambda = 2.d0
+    character(2048) :: cached_lambdas = ""
     integer :: rank = 2
     integer :: Nmax_srg_edge=-1
     ! 2-body
@@ -297,7 +300,8 @@ contains
     integer :: emax_convert=-1, e2max_convert=-1, e3max_convert=-1, lmax_convert=-1
     character(2048) :: files_combined = ""
     character(1024) :: weights_combined = "none"
-    type(str) :: Operators_str, files_combined_str, del
+    type(str) :: Operators_str, files_combined_str, cached_lambdas_str, del
+    type(str), allocatable :: cached_lambda_strs(:)
 
     logical :: ex
     logical :: test_mode = .false.
@@ -316,10 +320,10 @@ contains
 
     ! input file name
     character(256) :: inputfile
-    integer :: i
+    integer :: i, ios
 
     logical :: count_memory=.false.
-    namelist /input/ rank, hw, renorm, lambda, N2max, &
+    namelist /input/ rank, hw, renorm, lambda, cached_lambdas, N2max, &
         & jmax2, nmesh2, pmax2, NNInt, trans2lab, &
         & N3max, jmax3, LECs, path_to_tmp_dir, &
         & lambda_3nf_local, lambda_3nf_nonlocal, snt_mass, &
@@ -476,6 +480,30 @@ contains
     end if
 
     params%Hebeler_fn_head = Hebeler_fn_head
+    if(len_trim(cached_lambdas) == 0) then
+      allocate(params%cached_lambdas(0))
+    else
+      cached_lambdas_str = cached_lambdas
+      del = ","
+      call s%split(cached_lambdas_str, del, cached_lambda_strs)
+      allocate(params%cached_lambdas(size(cached_lambda_strs)))
+      do i = 1, size(cached_lambda_strs)
+        read(cached_lambda_strs(i)%val, *, iostat=ios) params%cached_lambdas(i)
+        if(ios /= 0 .or. params%cached_lambdas(i) <= 0.d0) then
+          write(*,'(3a)') "Invalid cached_lambdas entry: '", trim(cached_lambda_strs(i)%val), "'"
+          stop
+        end if
+        if(params%cached_lambdas(i) < params%lambda - 1.d-10) then
+          write(*,'(a,f10.5,a,f10.5)') "cached_lambdas entry ", params%cached_lambdas(i), &
+              & " is below the final lambda ", params%lambda
+          stop
+        end if
+      end do
+      if(rank /= 3 .or. trim(renorm) /= "srg" .or. trim(renorm_space2) /= "ho") then
+        write(*,'(a)') "cached_lambdas requires rank=3, renorm='srg', and renorm_space2='ho'."
+        stop
+      end if
+    end if
     Operators_str = Hebeler_fn_tails
     del = ","
     call s%split(Operators_str,del,params%Hebeler_fn_tails)
@@ -522,6 +550,11 @@ contains
     params2%hw =            params1%hw
     params2%renorm =        params1%renorm
     params2%lambda =        params1%lambda
+    if(allocated(params2%cached_lambdas)) deallocate(params2%cached_lambdas)
+    if(allocated(params1%cached_lambdas)) then
+      allocate(params2%cached_lambdas(size(params1%cached_lambdas)))
+      params2%cached_lambdas = params1%cached_lambdas
+    end if
     params2%particle_rank = params1%particle_rank
     params2%N2max =         params1%N2max
     params2%jmax2 =         params1%jmax2
@@ -698,6 +731,16 @@ contains
       write(iunit,'(2a)') '# renorm: ', trim(params%renorm%val)
     else
       write(iunit,'(3a, f6.2)') '# renorm: ', trim(params%renorm%val), ', lambda = ', params%lambda
+      if(allocated(params%cached_lambdas)) then
+        if(size(params%cached_lambdas) > 0) then
+          write(iunit,'(a)',advance='no') '# cached_lambdas = '
+          do i = 1, size(params%cached_lambdas)
+            if(i > 1) write(iunit,'(a)',advance='no') ','
+            write(iunit,'(f6.2)',advance='no') params%cached_lambdas(i)
+          end do
+          write(iunit,*)
+        end if
+      end if
       if(params%renorm%val == "srg") write(iunit,'(2a)') '# Generator of SRG: ', trim(params%srg_generator%val)
     end if
     write(iunit,"(a)") "# "
@@ -785,6 +828,16 @@ contains
     write(unt,'(a,f6.2)') '# hw = ', this%hw
     write(unt,'(a,a)') '# renorm = ', trim(this%renorm%val)
     write(unt,'(a,f8.4)') '# lambda = ', this%lambda
+    if(allocated(this%cached_lambdas)) then
+      if(size(this%cached_lambdas) > 0) then
+        write(unt,'(a)',advance='no') '# cached_lambdas = '
+        do i = 1, size(this%cached_lambdas)
+          if(i > 1) write(unt,'(a)',advance='no') ','
+          write(unt,'(f8.4)',advance='no') this%cached_lambdas(i)
+        end do
+        write(unt,*)
+      end if
+    end if
     write(unt,'(a,i4)') '# N2max = ', this%N2max
     write(unt,'(a,i3)') '# jmax2 = ', this%jmax2
     write(unt,'(a,i4)') '# nmesh2 = ', this%nmesh2
