@@ -1,7 +1,7 @@
 import subprocess
 
 # * This script is used to commit changes to a git repository.
-message = "upload"
+message = "update"
 
 
 commands = [["git", "add", "."], ["git", "commit", "-m", message], ["git", "pull", "origin", "main", "--rebase"], ["git", "push", "origin", "main"]]
