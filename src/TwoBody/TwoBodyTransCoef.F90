@@ -299,7 +299,7 @@ contains
 
   subroutine FinTCoefs(this)
     class(TCoefs), intent(inout) :: this
-    if(this%GetNumberLabStates() * this%GetNumberRelCMStates() == 0) return
+    if(this%GetNumberLabStates() == 0 .or. this%GetNumberRelCMStates() == 0) return
     deallocate(this%mat)
     deallocate(this%RelCMIndex)
     deallocate(this%LabIndex)
@@ -338,7 +338,7 @@ contains
       cnt = cnt + 1
     end do
     this%NumberRelCMStates = cnt
-    if(this%GetNumberLabStates() * this%GetNumberRelCMStates() == 0) return
+    if(this%GetNumberLabStates() == 0 .or. this%GetNumberRelCMStates() == 0) return
     allocate(this%mat( this%GetNumberRelCMStates(), this%GetNumberLabStates() ))
     allocate(this%RelCMIndex( this%GetNumberRelCMStates() ))
     allocate(this%LabIndex( this%GetNumberLabStates() ))
@@ -446,7 +446,7 @@ contains
       call this%N2max(N)%fin()
     end do
     deallocate(this%N2max)
-    if(this%GetNumberRelCMStates() * this%GetNumberLabStates() == 0) return
+    if(this%GetNumberRelCMStates() == 0 .or. this%GetNumberLabStates() == 0) return
     deallocate(this%RelCM)
     this%labels2n => null()
     this%iphase => null()
@@ -476,7 +476,7 @@ contains
     allocate(this%N2max(0:Nmax))
     call set_rel_cm( this, Jmax, this%NumberRelCMStates, .false. )
     this%NumberLabStates = chan%GetNumberStates()
-    if(this%GetNumberRelCMStates() * this%GetNumberLabStates() == 0) return
+    if(this%GetNumberRelCMStates() == 0 .or. this%GetNumberLabStates() == 0) return
     this%labels2n => chan%labels2n
     this%iphase => chan%iphase
     this%Index2a => chan%n2label1

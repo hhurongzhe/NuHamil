@@ -91,7 +91,7 @@ contains
     integer, intent(in) :: bra, ket
     real(8) :: me
     me = 0.d0
-    if(bra*ket == 0) return
+    if(bra == 0 .or. ket == 0) return
     me = this%m(bra,ket)
   end function GetMEFromIndex
 
@@ -294,6 +294,7 @@ contains
     call scalar%init(jacl,jacl,this%opname)
     ti = omp_get_wtime()
     read(iusc) n
+    if(n/=size(scalar%m,1)) error stop "Wrong Jacobi matrix dimension"
     read(iusc) scalar%m
     call timer%Add(sy%str('Read from file'), omp_get_wtime() - ti)
 
@@ -798,8 +799,8 @@ contains
                   do Jpq_ket = Jpq_ket_min, Jpq_ket_max
                     if(triag(Jpq_bra, Jpq_ket, op%GetOpJ())) cycle
                     me = me + (-1.d0)**(Lpq_bra+Lpq_ket-Jpq_ket+1+(bra%GetJ3()+Jbra+ket%GetJ3()+jr)/2+op%GetOpJ()) * &
-                        & sqrt(dble( (2*Jpq_bra+1)*(bra%GetJ3()+1)*(2*bra%GetL3()+1)*(Jbra+1)*(Jket+1)* &
-                        & (2*Jpq_ket+1)*(ket%GetJ3()+1)*(2*ket%GetL3()+1))) * dble(jr+1) * &
+                        & sqrt(dble(2*Jpq_bra+1)*dble(bra%GetJ3()+1)*dble(2*bra%GetL3()+1)*dble(Jbra+1)* &
+                        & dble(2*Jpq_ket+1)*dble(ket%GetJ3()+1)*dble(2*ket%GetL3()+1)*dble(Jket+1)) * dble(jr+1) * &
                         & sixj1%get(2*bra%GetJ12(), 2*Lpq_bra, 2*Jpq_bra, jr, Jbra, bra%GetJ3()) * &
                         & sixj2%get(2*Lpq_bra, 2*lr, 2*bra%GetL3(), 1, bra%GetJ3(), jr) * &
                         & sixj1%get(2*ket%GetJ12(), 2*Lpq_ket, 2*Jpq_ket, jr, Jket, ket%GetJ3()) * &
@@ -1071,58 +1072,51 @@ contains
     end if
   end subroutine NonAsym_to_Asym
 
-  function GetFileNameThreeBodyJacScalarChan(this, ms, hw, oprtr, &
-        &  genuine3bf, Regulator, RegulatorPower, renorm, &
-        &  lambda_3nf_local, lambda_3nf_nonlocal, lambda, c1, c3, c4, cd, ce, &
-        &  J3max_initial_3nf, path_to_dir) result(f)
+  function GetFileNameThreeBodyJacScalarChan(this,ms,hw,oprtr,p,lambda) result(f)
+    use NuHamilInput, only: InputParameters
     class(ThreeBodyJacOpChanIso), intent(inout) :: this
-    type(ThreeBodyJacIsoChan), intent(in) :: ms
-    logical, intent(in) :: genuine3bf
-    integer, intent(in) :: RegulatorPower, J3max_initial_3nf
-    type(str), intent(in) :: oprtr, renorm, Regulator, path_to_dir
-    real(8), intent(in) :: lambda, lambda_3nf_local, lambda_3nf_nonlocal
-    real(8), intent(in) :: hw, c1, c3, c4, cd, ce
-    type(str) :: f, dir, pari
+    type(ThreeBodyJacIsoChan), intent(in), target :: ms
+    type(str), intent(in) :: oprtr
+    type(InputParameters), intent(in) :: p
+    real(8), intent(in) :: hw, lambda
+    type(str) :: f, dir, pari, tag
     type(sys) :: s
-
-    this%opname = oprtr
-    dir = path_to_dir + s%str('/ops')
+    integer :: u,dim,ios
+    integer(8) :: bytes, expected
+    logical :: exists, full
+    this%opname=oprtr
+    dir=p%path_to_tmp_dir+s%str('/ops')
     call s%mkdir(dir%val)
+    full=p%genuine_3bf.and.ms%GetJ()<=p%J3max_initial_3nf
+    tag=s%str('NNN-ind')
+    if(full) tag=s%str('NNN-full')
     select case(oprtr%val)
-    case('hamil',"Hamil","NNNint")
-      f = dir + s%str("/")
+    case('hamil','Hamil','NNNint')
     case default
-      f = dir + s%str("/") + oprtr +  s%str('_')
+      tag=oprtr+s%str('_')+tag
     end select
+    pari=merge('+','-',ms%GetParity()==1)
+    f=dir+s%str('/')+tag+s%str('_')+p%NNInt+s%str('_j')+s%str(ms%GetJ())+ &
+      s%str('p')+pari+s%str('t')+s%str(ms%GetT())+s%str('_Nmax')+s%str(ms%GetNmax())+s%str('_')+p%renorm
+    if(p%renorm%val=='srg') f=f+s%str(lambda)
+    f=f+s%str('_hw')+s%str(hw)
 
-    if(genuine3bf .and. ms%GetJ() <= J3max_initial_3nf) then
-      f = f + s%str('NNN-full')
-    else
-      f = f + s%str('NNN-ind')
-    end if
+    f=f+s%str('.bin')
 
-    if(ms%GetParity() == -1) pari = '-'
-    if(ms%GetParity() ==  1) pari = '+'
-    f = f + s%str('_j') + s%str(ms%GetJ()) + &
-        & s%str('p') + pari + s%str('t') + s%str(ms%GetT()) + &
-        & s%str('_Nmax') + s%str(ms%GetNmax())
-    if(genuine3bf .and. ms%GetJ() <= J3max_initial_3nf) then
-      f = f + s%str("_") + Regulator + s%str(RegulatorPower)
-      select case(Regulator%val)
-      case("LNL","lnl",'local-non-local',"Local-Non-Local")
-        f = f + s%str("_") + s%str(lambda_3nf_local) + s%str("_") + s%str(lambda_3nf_nonlocal)
-      case('Local', 'local')
-        f = f + s%str("_") + s%str(lambda_3nf_local)
-      case('NonLocal', 'nonlocal', 'Nonlocal')
-        f = f + s%str("_") + s%str(lambda_3nf_nonlocal)
-      end select
-      f = f + s%str("_c1_") + s%str(c1) + s%str("_c3_") + &
-          & s%str(c3) + s%str("_c4_") + s%str(c4) + &
-          & s%str('_cD_') + s%str(cd) + s%str('_cE_') + s%str(ce)
+    ! Check even fast paths which skip the SRG without reading the matrix.
+    inquire(file=f%val,exist=exists)
+    if(.not.exists) return
+    open(newunit=u,file=f%val,status='old',action='read',form='unformatted',access='stream')
+    inquire(unit=u,size=bytes)
+    read(u,iostat=ios) dim
+    if(ios/=0) error stop 'Unreadable Jacobi cache header'
+    close(u)
+    ! Older caches may have a trailing 64-byte tag. Ignore its contents.
+    expected = 4_8 + 8_8*dim*dim
+    if(dim/=ms%GetNumberAStates().or.(bytes/=expected.and.bytes/=expected+64_8)) then
+      write(*,*) 'Invalid Jacobi cache size: ',f%val
+      error stop 'Incomplete or incompatible Jacobi cache'
     end if
-    f = f + s%str('_') + renorm
-    if(renorm%val == 'srg') f = f + s%str(lambda)
-    f = f + s%str('_hw') + s%str(hw) + s%str('.bin')
   end function GetFileNameThreeBodyJacScalarChan
 
   subroutine init_overlaps(hw_orig, hw_target, Nmax)
@@ -1191,7 +1185,7 @@ contains
         nchket => chbra%GetNmaxChannel(Nket)
         n_states_bra = nchbra%GetNumberAStates()
         n_states_ket = nchket%GetNumberAStates()
-        if(n_states_bra * n_states_ket == 0) cycle
+        if(n_states_bra == 0 .or. n_states_ket == 0) cycle
         allocate(v( n_states_bra, n_states_ket ))
 
         do bra = 1, n_states_bra

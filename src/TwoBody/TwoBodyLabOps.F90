@@ -225,7 +225,7 @@ contains
     do chbra = 1, this%ms%GetNumberChannels()
       do chket = 1, this%ms%GetNumberChannels()
         if(this%MatCh(chbra,chket)%zero) cycle
-        r = r + 8.d0 * dble(size(this%MatCh(chbra,chket)%m)) / 1024.d0**3
+        r = r + 8.d0 * dble(size(this%MatCh(chbra,chket)%m,kind=8)) / 1024.d0**3
       end do
     end do
   end function GetMemory
@@ -440,7 +440,7 @@ contains
     function ls_to_jj(la, ja, lb, jb, Lab, Sab, J) result(res)
       integer, intent(in) :: la, ja, lb, jb, Lab, Sab, J
       real(8) :: res
-      res = sqrt(dble((ja+1)*(jb+1)*(2*Lab+1)*(2*Sab+1))) * &
+      res = sqrt(dble(ja+1)*dble(jb+1)*dble(2*Lab+1)*dble(2*Sab+1)) * &
           & snj(2*la, 1, ja, 2*lb, 1, jb, 2*Lab, 2*Sab, 2*J)
     end function ls_to_jj
   end function SpinTensorDecomposition
@@ -588,7 +588,7 @@ contains
 
     chbra = ms%jpz2idx(Jab,Pab,Tzab)
     chket = ms%jpz2idx(Jcd,Pcd,Tzcd)
-    if(chbra * chket == 0) return
+    if(chbra == 0 .or. chket == 0) return
 
     if( .not. this%reduced_me() ) r = this%MatCh(chbra,chket)%GetScalar(ms%jpz(chket),a,b,c,d)
     if(       this%reduced_me() ) then
@@ -611,7 +611,7 @@ contains
     ph = ms%GetPhase(a,b) * ms%GetPhase(c,d)
     bra = ms%GetIndex(a,b)
     ket = ms%GetIndex(c,d)
-    if(bra * ket == 0) return
+    if(bra == 0 .or. ket == 0) return
     r = this%m(bra,ket) * ph
 
   end function GetScalar
@@ -627,7 +627,7 @@ contains
     ph = chbra%GetPhase(a,b) * chket%GetPhase(c,d)
     bra = chbra%GetIndex(a,b)
     ket = chket%GetIndex(c,d)
-    if(bra * ket == 0) return
+    if(bra == 0 .or. ket == 0) return
     r = this%m(bra,ket) * ph
   end function GetTensor
 
@@ -3840,11 +3840,11 @@ contains
 
     chbra = ms%GetIndex(J12,P12,Z12)
     chket = ms%GetIndex(J34,P34,Z34)
-    if(chbra * chket == 0) return
+    if(chbra == 0 .or. chket == 0) return
 
     bra = ms%jpz(chbra)%GetIndex(i1,i2)
     ket = ms%jpz(chket)%GetIndex(i3,i4)
-    if(bra * ket == 0) return
+    if(bra == 0 .or. ket == 0) return
 
     phase = ms%jpz(chbra)%GetPhase(i1,i2) * &
         &   ms%jpz(chket)%GetPhase(i3,i4)
@@ -3889,7 +3889,7 @@ contains
 
     bra = ms%jpz(ch)%GetIndex(i1,i2)
     ket = ms%jpz(ch)%GetIndex(i3,i4)
-    if(bra * ket == 0) return
+    if(bra == 0 .or. ket == 0) return
 
     phase = ms%jpz(ch)%GetPhase(i1,i2) * &
         &   ms%jpz(ch)%GetPhase(i3,i4)
@@ -3935,11 +3935,11 @@ contains
 
     chbra = ms%GetIndex(J12,P12,Z12)
     chket = ms%GetIndex(J34,P34,Z34)
-    if(chbra * chket == 0) return
+    if(chbra == 0 .or. chket == 0) return
 
     bra = ms%jpz(chbra)%GetIndex(i1,i2)
     ket = ms%jpz(chket)%GetIndex(i3,i4)
-    if(bra * ket == 0) return
+    if(bra == 0 .or. ket == 0) return
 
     phase = ms%jpz(chbra)%GetPhase(i1,i2) * &
         &   ms%jpz(chket)%GetPhase(i3,i4)
@@ -3988,7 +3988,7 @@ contains
 
     bra = ms%jpz(ch)%GetIndex(i1,i2)
     ket = ms%jpz(ch)%GetIndex(i3,i4)
-    if(bra * ket == 0) return
+    if(bra == 0 .or. ket == 0) return
 
     phase = ms%jpz(ch)%GetPhase(i1,i2) * &
         &   ms%jpz(ch)%GetPhase(i3,i4)

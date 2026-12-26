@@ -10,6 +10,8 @@ subroutine MACRO_ADD_SUFX(trans_to_lab_basis_isospin_)(params)
   type(ThreeBodyJacIsoSpace) :: jac
   type(MACRO_ADD_SUFX(TransJac2LabSpaceIsospin)) :: jac2lab
   real(8) :: time_ms
+  character(16) :: jacobi_only
+  call get_environment_variable('NUHAMIL_JACOBI_ONLY',jacobi_only)
   nch = ((params%jmax3 + 1) / 2) * 4
   allocate(jpt(3,nch), slranks(nch))
   n = 0
@@ -22,9 +24,33 @@ subroutine MACRO_ADD_SUFX(trans_to_lab_basis_isospin_)(params)
     end do
   end do
 
+  ! Before dynamic dispatch, let the sole NN writer finish the shared
+  ! bare HO cache. The dispatcher synchronizes all ranks before work.
+  if (nprocs>1 .and. myrank==nprocs-1 .and. params%renorm_space2%val=='ho' &
+      .and. params%renorm%val=='srg' .and. .not.params%NN_only) then
+    block
+      type(TwoBodyRelSpaceSpinIsoHOBasis) :: relspin
+      type(NNForceHOIsospin) :: bare, unitary
+      type(InputParameters) :: input
+      input=params
+      input%renorm=sy%str('bare')
+      call relspin%init(params%hw,params%N2max,params%J2max_NNint)
+      call bare%init(relspin)
+      call unitary%init(relspin)
+      call bare%SetNNForceHOIsospin(unitary,input)
+      call bare%fin()
+      call unitary%fin()
+      call relspin%fin()
+    end block
+  end if
   call parent_child_procedure(calc_each_channel, nch, slranks, time_ms)
   if(nprocs>1) call timer%add(sy%str('MPI parent-child, three-body force'), time_ms)
 
+  ! A separate invocation can use a different thread count for lab conversion.
+  if (jacobi_only=='1') then
+    if(myrank==0) write(*,*) 'Jacobi stage complete',nch
+    return
+  end if
   if(params%only_hf_monopole) then
 
     if(params%no2b_channel_begin == -1) call MACRO_ADD_SUFX(trans_to_lab_monopole_)(params)
@@ -79,14 +105,7 @@ contains
 
     Nmax = GetRampNmax(jpt(1,ich), params%ramp)
     f = jac%GetFileName(jpt(1,ich),jpt(2,ich),jpt(3,ich),Nmax,params%path_to_tmp_dir)
-    fv =  U%GetFileName(jac,params%hw,s%str('NNNint'),params%genuine_3bf, params%regulator, &
-        & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-        & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-        & params%path_to_tmp_dir)
-    fut = U%GetFileName(jac,params%hw,s%str('UT'),params%genuine_3bf, params%regulator, &
-        & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-        & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-        & params%path_to_tmp_dir)
+
 
     write(*,'(a, i4, a, i2, a, i2, a, i2, a, i2)') &
         &  'myrank=', myrank, ',  :Calculating for J = ', &
@@ -118,6 +137,8 @@ contains
       return
     end if
 
+    fv =  U%GetFileName(jac,params%hw,s%str('NNNint'),params,params%lambda)
+    fut = U%GetFileName(jac,params%hw,s%str('UT'),params,params%lambda)
     if(s%isfile(fv) .and. s%isfile(fut)) then
       call jac%fin()
       return
@@ -237,11 +258,7 @@ subroutine MACRO_ADD_SUFX(trans_to_lab_monopole_)(params)
   type(sys) :: s
   type(str) :: filename
 #ifdef MPI
-#ifdef SPARC
-  integer :: n1d
-#else
   integer(8) :: n1d
-#endif
   integer :: tag_channel=15
   integer :: tag_me_temp=16
 #endif
@@ -328,17 +345,17 @@ contains
 #ifdef MPI
     if(myrank /= 0) then
       n_states = channel%GetNumberStates()
-      n1d = int( n_states, kind(n1d)) * int( n_states+1, kind(n1d) ) / int(2,kind(n1d))
+      n1d = int(n_states,8) * (n_states+1_8) / 2_8
       call mpi_send(ch,1,mpi_integer,0,tag_channel,mpi_comm_world,ierr)
 #if defined(half_precision)
       allocate(v(n1d))
       v(:) = opmon%MatCh(ch)%v(:)%i16
-      call mpi_send(v(1), n1d, mpi_integer2, 0, tag_me_temp, mpi_comm_world, ierr)
+      call send_i2(v, n1d, 0, tag_me_temp)
       deallocate(v)
 #elif defined(single_precision)
-      call mpi_send(opmon%MatCh(ch)%v(1), n1d, mpi_real4, 0, tag_me_temp, mpi_comm_world, ierr)
+      call send_r4(opmon%MatCh(ch)%v, n1d, 0, tag_me_temp)
 #elif defined(double_precision)
-      call mpi_send(opmon%MatCh(ch)%v(1), n1d, mpi_real8, 0, tag_me_temp, mpi_comm_world, ierr)
+      call send_r8(opmon%MatCh(ch)%v, n1d, 0, tag_me_temp)
 #endif
     end if
 #endif
@@ -349,27 +366,23 @@ contains
 #ifdef MPI
     integer :: ch, n_states
     real(8) :: t1
-#ifdef SPARC
-    integer :: n1d
-#else
     integer(8) :: n1d
-#endif
 #if defined(half_precision) && defined(MPI)
     integer(2), allocatable :: v(:)
 #endif
     call mpi_recv(ch, 1, mpi_integer, mpi_any_source, tag_channel,mpi_comm_world, istatus, ierr)
     t1 = omp_get_wtime()
     n_states = spmon%Chan(ch)%GetNumberStates()
-    n1d = int( n_states, kind(n1d)) * int( n_states+1, kind(n1d) ) / int(2,kind(n1d))
+    n1d = int(n_states,8) * (n_states+1_8) / 2_8
 #if defined(half_precision)
     allocate(v(n1d))
-    call mpi_recv(v(1), n1d, mpi_integer2, istatus(mpi_source), tag_me_temp, mpi_comm_world, istatus, ierr)
+    call recv_i2(v, n1d, istatus(mpi_source), tag_me_temp)
     opmon%MatCh(ch)%v(:)%i16 = v(:)
     deallocate(v)
 #elif defined(single_precision)
-    call mpi_recv(opmon%MatCh(ch)%v(1),n1d,mpi_real4,istatus(mpi_source),tag_me_temp,mpi_comm_world,istatus,ierr)
+    call recv_r4(opmon%MatCh(ch)%v, n1d, istatus(mpi_source), tag_me_temp)
 #elif defined(double_precision)
-    call mpi_recv(opmon%MatCh(ch)%v(1),n1d,mpi_real8,istatus(mpi_source),tag_me_temp,mpi_comm_world,istatus,ierr)
+    call recv_r8(opmon%MatCh(ch)%v, n1d, istatus(mpi_source), tag_me_temp)
 #endif
     call timer%add(sy%str("Gathering data to parent node"), omp_get_wtime()-t1)
 #endif
@@ -668,11 +681,7 @@ contains
 #ifdef half_precision
     integer(2), allocatable :: tmp(:)
 #endif /* half_precision */
-#ifdef SPARC
-    integer :: n1d
-#else
     integer(8) :: n1d
-#endif /* SPARC */
 #endif /* MPI */
 
     loop = lab_no2b%GetSortedChannelIndex(ich_in)
@@ -707,17 +716,17 @@ contains
 #ifdef MPI
     if(myrank /= 0) then
       n_states = ch_averaged%GetNumberStates()
-      n1d = int( n_states, kind(n1d)) * int( n_states+1, kind(n1d) ) / int(2,kind(n1d))
+      n1d = int(n_states,8) * (n_states+1_8) / 2_8
       call mpi_send(ch,1,mpi_integer,0,tag_channel,mpi_comm_world,ierr)
 #if defined(half_precision)
       allocate( tmp( n1d ))
       tmp(:) = oplab_ch_no2b%v(:)%i16
-      call mpi_send(tmp(1), n1d, mpi_integer2, 0, tag_me_temp, mpi_comm_world, ierr)
+      call send_i2(tmp, n1d, 0, tag_me_temp)
       deallocate(tmp)
 #elif defined(single_precision)
-      call mpi_send(oplab_ch_no2b%v(1), n1d, mpi_real4, 0, tag_me_temp, mpi_comm_world, ierr)
+      call send_r4(oplab_ch_no2b%v, n1d, 0, tag_me_temp)
 #elif defined(double_precision)
-      call mpi_send(oplab_ch_no2b%v(1), n1d, mpi_real8, 0, tag_me_temp, mpi_comm_world, ierr)
+      call send_r8(oplab_ch_no2b%v, n1d, 0, tag_me_temp)
 #endif /* precision */
     end if
 #endif /* MPI */
@@ -734,11 +743,7 @@ contains
 #ifdef MPI
     integer :: ch, n_states
     real(8) :: t1
-#ifdef SPARC
-    integer :: n1d
-#else
     integer(8) :: n1d
-#endif /* SPARC */
 #if defined(half_precision)
     integer(2), allocatable :: tmp(:)
     type(my_real16), allocatable :: tmp16(:)
@@ -750,16 +755,16 @@ contains
     call mpi_recv(ch,1,mpi_integer,mpi_any_source,tag_channel,mpi_comm_world,istatus,ierr)
     t1 = omp_get_wtime()
     n_states = spno2b%Chan(ch)%GetNumberStates()
-    n1d = int( n_states, kind(n1d)) * int( n_states+1, kind(n1d) ) / int(2,kind(n1d))
+    n1d = int(n_states,8) * (n_states+1_8) / 2_8
     allocate(tmp(n1d))
 #if defined(half_precision)
     allocate(tmp16(n1d))
-    call mpi_recv(tmp,n1d,mpi_real4,istatus(mpi_source),tag_me_temp,mpi_comm_world,istatus,ierr)
+    call recv_i2(tmp, n1d, istatus(mpi_source), tag_me_temp)
     tmp16(:)%i16 = tmp(:)
 #elif defined(single_precision)
-    call mpi_recv(tmp,n1d,mpi_real4,istatus(mpi_source),tag_me_temp,mpi_comm_world,istatus,ierr)
+    call recv_r4(tmp, n1d, istatus(mpi_source), tag_me_temp)
 #elif defined(double_precision)
-    call mpi_recv(tmp,n1d,mpi_real8,istatus(mpi_source),tag_me_temp,mpi_comm_world,istatus,ierr)
+    call recv_r8(tmp, n1d, istatus(mpi_source), tag_me_temp)
 #endif /* precision */
 #if defined(half_precision)
     opno2b%MatCh(ch)%v(:) = opno2b%MatCh(ch)%v(:) + tmp16(:)
@@ -1134,11 +1139,7 @@ contains
 #if defined(half_precision)
     integer(2), allocatable :: tmp(:,:)
 #endif /* half_precision */
-#ifdef SPARC
-    integer :: n1d
-#else
     integer(8) :: n1d
-#endif /* SPARC */
 #endif /* MPI */
 
     chbra_original => lab_no2b%GetChannel( ibras(loop) )
@@ -1191,12 +1192,12 @@ contains
 #if defined(half_precision)
       allocate( tmp( chbra_averaged%GetNumberStates(), chket_averaged%GetNumberStates() ))
       tmp(:,:) = oplab_ch_no2b%m(:,:)%i16
-      call mpi_send(tmp(1,1), n1d, mpi_integer2, 0, tag_me_temp, mpi_comm_world, ierr)
+      call send_i2(tmp, n1d, 0, tag_me_temp)
       deallocate(tmp)
 #elif defined(single_precision)
-      call mpi_send(oplab_ch_no2b%m(1,1), n1d, mpi_real4, 0, tag_me_temp, mpi_comm_world, ierr)
+      call send_r4(oplab_ch_no2b%m, n1d, 0, tag_me_temp)
 #elif defined(double_precision)
-      call mpi_send(oplab_ch_no2b%m(1,1), n1d, mpi_real8, 0, tag_me_temp, mpi_comm_world, ierr)
+      call send_r8(oplab_ch_no2b%m, n1d, 0, tag_me_temp)
 #endif /* precision */
     end if
 #endif /* MPI */
@@ -1219,11 +1220,7 @@ contains
 #ifdef MPI
     integer :: nbra, nket
     real(8) :: t1
-#ifdef SPARC
-    integer :: n1d
-#else
     integer(8) :: n1d
-#endif /* SPARC */
 #if defined(single_precision)
     real(4), allocatable :: tmp(:,:)
     real(4) :: flip
@@ -1250,12 +1247,12 @@ contains
     flip = real( (-1.d0)**( (2*chket%GetJ12()+chket%GetT()-2*chbra%GetJ12()-chbra%GetT())/2 ), kind=kind(flip) )
 #if defined(half_precision)
     allocate(tmp16(nbra,nket))
-    call mpi_recv(tmp(1,1),n1d,mpi_real4,istatus(mpi_source),tag_me_temp,mpi_comm_world,istatus,ierr)
+    call recv_i2(tmp, n1d, istatus(mpi_source), tag_me_temp)
     tmp16(:,:)%i16 = tmp(:,:)
 #elif defined(single_precision)
-    call mpi_recv(tmp(1,1),n1d,mpi_real4,istatus(mpi_source),tag_me_temp,mpi_comm_world,istatus,ierr)
-#elif defined(double_precisoin)
-    call mpi_recv(tmp(1,1),n1d,mpi_real8,istatus(mpi_source),tag_me_temp,mpi_comm_world,istatus,ierr)
+    call recv_r4(tmp, n1d, istatus(mpi_source), tag_me_temp)
+#elif defined(double_precision)
+    call recv_r8(tmp, n1d, istatus(mpi_source), tag_me_temp)
 #endif /* precision */
 
 #if defined(half_precision)

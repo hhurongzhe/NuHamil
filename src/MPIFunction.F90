@@ -9,8 +9,56 @@ module MPIFunction
   integer :: idest, idummy
   integer :: istatus(mpi_status_size)
   integer :: procs
+  ! Bound both the MPI count and the byte length (at most 1 GiB for real(8)).
+#ifndef NUHAMIL_MPI_CHUNK
+#define NUHAMIL_MPI_CHUNK 134217728
+#endif
+  integer(8), parameter :: mpi_chunk_elements = NUHAMIL_MPI_CHUNK
 #endif
 contains
+#ifdef MPI
+  pure integer function chunk_count(first,n)
+    integer(8), intent(in) :: first,n
+    chunk_count = int(min(mpi_chunk_elements,n-first+1_8))
+  end function
+
+#define BUFFER_TYPE integer(2)
+#define BUFFER_MPI MPI_INTEGER2
+#define SEND_CHUNKS send_i2
+#define RECV_CHUNKS recv_i2
+#define BCAST_CHUNKS bcast_i2
+#include "mpi_transfer.inc"
+#undef BCAST_CHUNKS
+#undef RECV_CHUNKS
+#undef SEND_CHUNKS
+#undef BUFFER_MPI
+#undef BUFFER_TYPE
+
+#define BUFFER_TYPE real(4)
+#define BUFFER_MPI MPI_REAL4
+#define SEND_CHUNKS send_r4
+#define RECV_CHUNKS recv_r4
+#define BCAST_CHUNKS bcast_r4
+#include "mpi_transfer.inc"
+#undef BCAST_CHUNKS
+#undef RECV_CHUNKS
+#undef SEND_CHUNKS
+#undef BUFFER_MPI
+#undef BUFFER_TYPE
+
+#define BUFFER_TYPE real(8)
+#define BUFFER_MPI MPI_REAL8
+#define SEND_CHUNKS send_r8
+#define RECV_CHUNKS recv_r8
+#define BCAST_CHUNKS bcast_r8
+#include "mpi_transfer.inc"
+#undef BCAST_CHUNKS
+#undef RECV_CHUNKS
+#undef SEND_CHUNKS
+#undef BUFFER_MPI
+#undef BUFFER_TYPE
+#endif
+
   subroutine parent_child_procedure(Method, ntotal, slranks, time)
     interface
       subroutine Method(cnt)

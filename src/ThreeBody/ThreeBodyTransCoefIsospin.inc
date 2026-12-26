@@ -385,7 +385,7 @@ contains
 
   subroutine FinTCoefs(this)
     class(MACRO_ADD_SUFX(TCoefs)), intent(inout) :: this
-    if(this%GetNumberLabStates() * this%GetNumberASJacCMStates() * this%GetNumberNASJacCMStates() == 0) return
+    if(this%GetNumberLabStates() == 0 .or. this%GetNumberASJacCMStates() == 0 .or. this%GetNumberNASJacCMStates() == 0) return
     deallocate(this%mat)
     deallocate(this%NASJacCMIndex)
     deallocate(this%ASJacCMIndex)
@@ -406,7 +406,7 @@ contains
     real(8) :: time
 
     call set_lab_jacobi_cm_indices(this, chan, N, n_nas, n_as, n_lab, .false.)
-    if(n_nas * n_as * n_lab == 0) return
+    if(n_nas == 0 .or. n_as == 0 .or. n_lab == 0) return
 
     call set_lab_jacobi_cm_indices(this, chan, N, n_nas, n_as, n_lab, .true.)
     call set_lab_jacobi_cm_indices(temp, chan, N, n_nas, n_as, n_lab, .true.)

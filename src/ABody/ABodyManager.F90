@@ -684,14 +684,8 @@ contains
         return
       end if
 
-      fv = u%GetFileName(jac,params%hw,s%str("NNNint"),params%genuine_3bf, params%regulator, &
-          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-          & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-          & params%path_to_tmp_dir)
-      fut= u%GetFileName(jac,params%hw,s%str("UT"),params%genuine_3bf, params%regulator, &
-          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-          & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-          & params%path_to_tmp_dir)
+      fv = u%GetFileName(jac,params%hw,s%str("NNNint"),params,params%lambda)
+      fut= u%GetFileName(jac,params%hw,s%str("UT"),params,params%lambda)
 
       if(s%isfile(fv) .and. s%isfile(fut)) then
         call jac%fin()

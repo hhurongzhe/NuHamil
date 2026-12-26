@@ -276,7 +276,7 @@ contains
     ChLab => lab%GetChannel(ich)
     bra = ChLab%GetIndex(a,b,c,Jab,Tab)
     ket = ChLab%GetIndex(d,e,f,Jde,Tde)
-    if( bra*ket == 0 ) return
+    if( bra == 0 .or. ket == 0 ) return
     r = this%MatCh(ich,ich)%m(bra,ket)
   end function GetThBME_scalar
 
@@ -319,12 +319,12 @@ contains
     if( Pbra * Pket * this%GetOpP() /= 1 ) return
     ichbra = lab%GetIndex(Jbra, Pbra, Tbra)
     ichket = lab%GetIndex(Jket, Pket, Tket)
-    if( ichbra*ichket==0 ) return
+    if( ichbra == 0 .or. ichket == 0 ) return
     LabBra => lab%GetChannel(ichbra)
     LabKet => lab%GetChannel(ichket)
     bra = LabBra%GetIndex(a,b,c,Jab,Tab)
     ket = LabKet%GetIndex(d,e,f,Jde,Tde)
-    if( bra*ket == 0 ) return
+    if( bra == 0 .or. ket == 0 ) return
     if( ichbra < ichket ) then
       r = this%MatCh(ichket,ichbra)%m(ket,bra) * real((-1.d0)**( (Jket+Tket-Jbra-Tbra)/2 ), kind=kind(r))
       return
@@ -367,7 +367,7 @@ contains
     ChLab => lab%GetChannel(ich)
     bra = ChLab%GetIndex(a,b,c,Jab,Tab)
     ket = ChLab%GetIndex(d,e,f,Jde,Tde)
-    if( bra*ket == 0 ) return
+    if( bra == 0 .or. ket == 0 ) return
     this%MatCh(ich,ich)%m(bra,ket) = ME
     this%MatCh(ich,ich)%m(ket,bra) = ME
   end subroutine SetThBME_scalar
@@ -410,12 +410,12 @@ contains
     if( Pbra * Pket * this%GetOpP() /= 1 ) return
     ichbra = lab%GetIndex(Jbra, Pbra, Tbra)
     ichket = lab%GetIndex(Jket, Pket, Tket)
-    if( ichbra*ichket==0 ) return
+    if( ichbra == 0 .or. ichket == 0 ) return
     LabBra => lab%GetChannel(ichbra)
     LabKet => lab%GetChannel(ichket)
     bra = LabBra%GetIndex(a,b,c,Jab,Tab)
     ket = LabKet%GetIndex(d,e,f,Jde,Tde)
-    if( bra*ket == 0 ) return
+    if( bra == 0 .or. ket == 0 ) return
     if( ichbra < ichket ) then
       this%MatCh(ichket,ichbra)%m(ket,bra) = ME * real((-1.d0)**( (Jket+Tket-Jbra-Tbra)/2 ),kind=kind(ME))
       return
@@ -458,7 +458,7 @@ contains
         tket = chket_new%GetT()
         ichbra_old = ms_old%GetIndex( jbra, pbra, tbra )
         ichket_old = ms_old%GetIndex( jket, pket, tket )
-        if( ichbra_old * ichket_old == 0) stop "Error in ThreeBodyLabOpsIso: Truncate, chan"
+        if( ichbra_old == 0 .or. ichket_old == 0) stop "Error in ThreeBodyLabOpsIso: Truncate, chan"
         chbra_old => ms_old%GetChannel( ichbra_old )
         chket_old => ms_old%GetChannel( ichket_old )
 
@@ -468,7 +468,7 @@ contains
           do ket = 1, chket_new%GetNumberStates()
             defJT = chket_new%GetABCJT( ket )
             ket_old = chket_old%GetIndex(defJT)
-            if(bra_old * ket_old == 0) stop "Error in ThreeBodyLabOpsIso: Truncate, sub"
+            if(bra_old == 0 .or. ket_old == 0) stop "Error in ThreeBodyLabOpsIso: Truncate, sub"
             op%MatCh(ichbra,ichket)%m(bra,ket) = &
                 & this%MatCh(ichbra_old,ichket_old)%m(bra_old,ket_old)
           end do
@@ -869,11 +869,7 @@ contains
 #ifdef MPI
     type(ThreeBodyLabIsoChan), pointer :: ChLab
     integer :: ch
-#ifdef SPARC
-      integer :: n1d
-#else
-      integer(8) :: n1d
-#endif
+      integer(8) :: n1d, first, rows
 #endif
     real(8) :: time_ms
 
@@ -930,11 +926,15 @@ contains
       n1d = int(ChLab%GetNumberStates(),kind(n1d)) * int(ChLab%GetNumberStates(),kind(n1d))
       if(n1d < 1) cycle
 #if defined(half_precision)
-      call mpi_bcast(this%MatCh(ch,ch)%m(1,1)%i16,n1d,mpi_integer2,slranks(ich),mpi_comm_world,ierr)
+      rows = size(this%MatCh(ch,ch)%m,1,kind=8)
+      do first = 1_8, n1d, mpi_chunk_elements
+        call mpi_bcast(this%MatCh(ch,ch)%m(1+mod(first-1,rows),1+(first-1)/rows)%i16, &
+            chunk_count(first,n1d), mpi_integer2, slranks(ich), mpi_comm_world, ierr)
+      end do
 #elif defined(single_precision)
-      call mpi_bcast(this%MatCh(ch,ch)%m(1,1),n1d,mpi_real4,slranks(ich),mpi_comm_world,ierr)
+      call bcast_r4(this%MatCh(ch,ch)%m, n1d, slranks(ich))
 #elif defined(double_precision)
-      call mpi_bcast(this%MatCh(ch,ch)%m(1,1),n1d,mpi_real8,slranks(ich),mpi_comm_world,ierr)
+      call bcast_r8(this%MatCh(ch,ch)%m, n1d, slranks(ich))
 #endif
     end do
     call mpi_barrier(mpi_comm_world, ierr)
@@ -1101,11 +1101,7 @@ contains
 #ifdef MPI
     type(ThreeBodyLabIsoChan), pointer :: Ch_bra, Ch_ket
     integer :: ich, chbra, chket
-#ifdef SPARC
-    integer :: n1d
-#else
-    integer(8) :: n1d
-#endif
+    integer(8) :: n1d, first, rows
 #endif
     real(8) :: ti, time_ms
 
@@ -1174,11 +1170,15 @@ contains
       n1d = int(Ch_bra%GetNumberStates(),kind(n1d)) * int(Ch_ket%GetNumberStates(),kind(n1d))
       if(n1d < 1) cycle
 #if defined(half_precision)
-      call mpi_bcast(this%MatCh(chbra,chket)%m(1,1)%i16,n1d,mpi_integer2,slranks(ich),mpi_comm_world,ierr)
+      rows = size(this%MatCh(chbra,chket)%m,1,kind=8)
+      do first = 1_8, n1d, mpi_chunk_elements
+        call mpi_bcast(this%MatCh(chbra,chket)%m(1+mod(first-1,rows),1+(first-1)/rows)%i16, &
+            chunk_count(first,n1d), mpi_integer2, slranks(ich), mpi_comm_world, ierr)
+      end do
 #elif defined(single_precision)
-      call mpi_bcast(this%MatCh(chbra,chket)%m(1,1),n1d,mpi_real4,slranks(ich),mpi_comm_world,ierr)
+      call bcast_r4(this%MatCh(chbra,chket)%m, n1d, slranks(ich))
 #elif defined(double_precision)
-      call mpi_bcast(this%MatCh(chbra,chket)%m(1,1),n1d,mpi_real8,slranks(ich),mpi_comm_world,ierr)
+      call bcast_r8(this%MatCh(chbra,chket)%m, n1d, slranks(ich))
 #endif
     end do
     call mpi_barrier(mpi_comm_world, ierr)

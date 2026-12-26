@@ -350,13 +350,13 @@ contains
     if(ket(4) > ms%GetJRelMax()+1) return
     ichbra = ms%GetIndex(bra(7), (-1) ** (bra(2)+bra(4)), bra(8), bra(6), bra(2))
     ichket = ms%GetIndex(ket(7), (-1) ** (ket(2)+ket(4)), ket(8), ket(6), ket(2))
-    if(ichbra*ichket == 0) return
+    if(ichbra == 0 .or. ichket == 0) return
     if(this%MatCh(ichbra,ichket)%is_zero) return
     chbra => ms%GetChannel(ichbra)
     chket => ms%GetChannel(ichket)
     ibra = chbra%GetIndex(bra(3), bra(4), bra(5), bra(1))
     iket = chket%GetIndex(ket(3), ket(4), ket(5), ket(1))
-    if(ibra*iket == 0) return
+    if(ibra == 0 .or. iket == 0) return
     this%MatCh(ichbra,ichket)%m(ibra,iket) = me
   end subroutine SetTwoBodyRelCMOpME
 
@@ -391,13 +391,13 @@ contains
     if(ket(4) > ms%GetJRelMax()+1) return
     ichbra = ms%GetIndex(bra(7), (-1) ** (bra(2)+bra(4)), bra(8), bra(6), bra(2))
     ichket = ms%GetIndex(ket(7), (-1) ** (ket(2)+ket(4)), ket(8), ket(6), ket(2))
-    if(ichbra*ichket == 0) return
+    if(ichbra == 0 .or. ichket == 0) return
     if(this%MatCh(ichbra,ichket)%is_zero) return
     chbra => ms%GetChannel(ichbra)
     chket => ms%GetChannel(ichket)
     ibra = chbra%GetIndex(bra(3), bra(4), bra(5), bra(1))
     iket = chket%GetIndex(ket(3), ket(4), ket(5), ket(1))
-    if(ibra*iket == 0) return
+    if(ibra == 0 .or. iket == 0) return
     r = this%MatCh(ichbra,ichket)%m(ibra,iket)
   end function GetTwoBodyRelCMOpME
 
@@ -459,7 +459,7 @@ contains
         hoket => chket_new%GetHOs(iket)
         ibra_old = chbra_old%GetIndex(hobra)
         iket_old = chket_old%GetIndex(hoket)
-        if(ibra_old * iket_old == 0) cycle
+        if(ibra_old == 0 .or. iket_old == 0) cycle
         op%m(ibra,iket) = this%m(ibra_old,iket_old)
       end do
     end do
@@ -483,7 +483,7 @@ contains
         chket => ms_new%GetChannel(iket)
         ibra_old = this%ms%GetIndex(chbra%GetJ(), chbra%GetParity(), chbra%GetZ(), chbra%GetJrel(), chbra%GetLcm())
         iket_old = this%ms%GetIndex(chket%GetJ(), chket%GetParity(), chket%GetZ(), chket%GetJrel(), chket%GetLcm())
-        if(ibra_old * iket_old == 0) cycle
+        if(ibra_old == 0 .or. iket_old == 0) cycle
         if(this%MatCh(ibra_old, iket_old)%is_zero) cycle
         opch = this%MatCh(ibra_old, iket_old)%Truncate(chbra, chket)
         op%MatCh(ibra,iket)%DMat = opch%DMat

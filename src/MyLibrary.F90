@@ -36,7 +36,7 @@ module MyLibrary
   !  If Make_BetaDecay_Hermitian is true, this will be taken into account.
 
   ! cache for Talmi-Moshinsky bracket
-  integer, private, parameter :: n_trinomial = 100, n_dbinomial=1000, n_triag=500
+  integer, private, parameter :: n_trinomial = 128, n_dbinomial=1000, n_triag=500
   real(8), private, allocatable  :: dtrinomial(:,:,:)
   real(8), private, allocatable  :: dbinomial(:,:), triangle_c(:,:,:)
 
@@ -380,6 +380,9 @@ contains
     if(ee + er /= e1 + e2) return
     if(triag(ll, lr, lm)) return
     if(triag(l1, l2, lm)) return
+    ! Each g() also indexes the table at energy + angular momentum + 1.
+    if(max(ee+ll, er+lr, e1+l1, e2+l2)+1 > n_trinomial) &
+        error stop "gmosh: increase n_trinomial for this oscillator space"
     t = dsqrt((d ** (e1 - er)) / ((1.d0 + d) ** (e1 + e2)))
     m = min(er, e2)
     s = 1.d0

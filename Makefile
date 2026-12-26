@@ -248,3 +248,13 @@ clean:
 
 -include $(wildcard $(DEPDIR)/*.d)
 -include $(wildcard $(DEPDIR)/makefile.d)
+
+$(OBJDIR)/TMTransformManager.o: $(SRCDIR_3Body)/TMTransFunctions.inc
+# All precision variants include the same implementation.
+three_templates := ThreeBodyLabFile ThreeBodyLabOpsIso ThreeBodyNO2BIsospin \
+  ThreeBodyTensorNO2BIsospin ThreeBodyTransCoefIsoMon ThreeBodyTransCoefIsoNO2B \
+  ThreeBodyTransCoefIsospin ThreeBodyVMonIso
+$(foreach tpl,$(three_templates),$(eval $(addprefix $(OBJDIR)/$(tpl),Single.o Half.o Double.o): $(SRCDIR_3Body)/$(tpl).inc))
+$(OBJDIR)/TwoBodyRelOpsMesh.o: $(SRCDIR_2Body)/include/block_for_rel_op_mesh.inc $(SRCDIR_2Body)/include/block_for_rel_op_mesh_channel.inc
+$(OBJDIR)/TwoBodyRelOpsMeshIso.o: $(SRCDIR_2Body)/include/block_for_rel_op_mesh_iso.inc $(SRCDIR_2Body)/include/block_for_rel_op_mesh_channel_iso.inc
+$(OBJDIR)/MPIFunction.o: src/mpi_transfer.inc

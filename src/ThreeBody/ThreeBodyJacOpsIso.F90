@@ -1,5 +1,6 @@
 module ThreeBodyJacOpsIso
   use omp_lib
+  use MPIFunction
   use ClassSys
   use OperatorDefinitions
   use ThreeBodyJacobiSpace
@@ -154,7 +155,7 @@ contains
     integer, intent(in) :: chbra, chket, ibra, iket
     real(8) :: me
     me = 0.d0
-    if(chbra * chket == 0) return
+    if(chbra == 0 .or. chket == 0) return
     me = this%MatCh(chbra,chket)%GetME(ibra,iket)
   end function GetMEFromIndex
 
@@ -166,7 +167,7 @@ contains
     me = 0.d0
     chbra = this%ms%GetIndex(Jbra, (-1)**Nbra, Tbra)
     chket = this%ms%GetIndex(Jket, (-1)**Nket, Tket)
-    if(chbra*chket == 0) return
+    if(chbra == 0 .or. chket == 0) return
     me = this%MatCh(chbra,chket)%GetME(Nbra,ibra,Nket,iket)
   end function GetMEFromQNs
 
@@ -300,8 +301,7 @@ contains
       do iket = 1, ms%GetNumberChannels()
         nket = ms%jpt(iket)%GetNumberAStates()
         if(nket < 1) cycle
-        call mpi_bcast(this%MatCh(iket,iket)%m(1,1), nket**2, mpi_real8, &
-            &          slranks(iket), mpi_comm_world, ierr)
+        call bcast_r8(this%MatCh(iket,iket)%m, size(this%MatCh(iket,iket)%m,kind=8), slranks(iket))
       end do
       call mpi_barrier(mpi_comm_world, ierr)
 #endif
@@ -344,10 +344,9 @@ contains
         iket = i2ket(cnt)
         nbra = ms%jpt(ibra)%GetNumberAStates()
         nket = ms%jpt(iket)%GetNumberAStates()
-        if(nbra * nket < 1) cycle
+        if(nbra < 1 .or. nket < 1) cycle
         if(this%MatCh(ibra,iket)%is_zero) cycle
-        call mpi_bcast(this%MatCh(ibra,iket)%m(1,1), nbra*nket, mpi_real8, &
-            &          slranks(cnt), mpi_comm_world, ierr)
+        call bcast_r8(this%MatCh(ibra,iket)%m, size(this%MatCh(ibra,iket)%m,kind=8), slranks(cnt))
       end do
       call mpi_barrier(mpi_comm_world, ierr)
 #endif
@@ -386,16 +385,7 @@ contains
       open(iunit, file=fn%val, form='unformatted', access='stream')
       call jch%readf(ms%GetFrequency(),iunit)
       close(iunit)
-      fn_v = ut%GetFileName(jch,params%hw_target,this%GetOpName(),params%genuine_3bf, params%regulator, &
-          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-          & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-          & params%path_to_tmp_dir)
-      if(params%hw_conversion) then
-        fn_v = ut%GetFileName(jch,params%hw,this%GetOpName(),params%genuine_3bf, params%regulator, &
-            & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-            & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-            & params%path_to_tmp_dir)
-      end if
+      fn_v = ut%GetFileName(jch,merge(params%hw,params%hw_target,params%hw_conversion),this%GetOpName(),params,params%lambda)
       ex = s%isfile(fn_v, s%str('set_three_body_jac_operator'))
       open(iunit, file=fn_v%val, form='unformatted', access='stream')
       call this%MatCh(ch,ch)%readf(jch,&
@@ -424,7 +414,7 @@ contains
 
       chbra = i2bra(loop)
       chket = i2ket(loop)
-      if(ms%jpt(chbra)%GetNumberAStates() * ms%jpt(chket)%GetNumberAStates() < 1) return
+      if(ms%jpt(chbra)%GetNumberAStates() < 1 .or. ms%jpt(chket)%GetNumberAStates() < 1) return
       if(this%MatCh(chbra,chket)%is_zero) return
       Nmax_file_bra = GetRampNmax(ms%jpt(chbra)%GetJ(), params%ramp)
       fn_jacobi = jbra%GetFileName(ms%jpt(chbra)%GetJ(), &
@@ -476,25 +466,8 @@ contains
       input = params
       call opeff%evolve(input, Nmax_file_bra, Nmax_file_ket)
 
-      fn_ut_bra = ut%GetFileName(jbra,params%hw_target,s%str("UT"),params%genuine_3bf, params%regulator, &
-          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-          & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-          & params%path_to_tmp_dir)
-      fn_ut_ket = ut%GetFileName(jket,params%hw_target,s%str("UT"),params%genuine_3bf, params%regulator, &
-          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-          & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-          & params%path_to_tmp_dir)
-
-      if(params%hw_conversion) then
-        fn_ut_bra = ut%GetFileName(jbra,params%hw,s%str("UT"),params%genuine_3bf, params%regulator, &
-            & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-            & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-            & params%path_to_tmp_dir)
-        fn_ut_ket = ut%GetFileName(jket,params%hw,s%str("UT"),params%genuine_3bf, params%regulator, &
-            & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-            & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-            & params%path_to_tmp_dir)
-      end if
+      fn_ut_bra = ut%GetFileName(jbra,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
+      fn_ut_ket = ut%GetFileName(jket,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
       ex = s%isfile(fn_ut_bra, s%str('In set_three_body_jac_operator'))
       ex = s%isfile(fn_ut_ket, s%str('In set_three_body_jac_operator'))
       if(chbra == chket) then
@@ -672,7 +645,7 @@ contains
         if(pbra * this%GetOpP() /= pket) cycle
         if(triag(tbra, tket, 2*this%GetOpT())) cycle
         write(wunit) jbra, pbra, tbra, nbra, jket, pket, tket, nket
-        if(nbra*nket>0) write(wunit) this%MatCh(chbra,chket)%m(:,:)
+        if(nbra > 0 .and. nket > 0) write(wunit) this%MatCh(chbra,chket)%m(:,:)
       end do
     end do
     close(wunit)
@@ -714,7 +687,7 @@ contains
             write(*,*) "Error occurs at", __LINE__, __FILE__
             stop
         end if
-        if(nbra*nket>0) read(runit) this%MatCh(chbra,chket)%m(:,:)
+        if(nbra > 0 .and. nket > 0) read(runit) this%MatCh(chbra,chket)%m(:,:)
       end do
     end do
     close(runit)
@@ -835,7 +808,7 @@ contains
     do ich = 1, ms%GetNumberChannels()
       n_nas = ms%jpt(ich)%GetNumberNAStates()
       if(n_nas < 1) cycle
-      call mpi_bcast(op%MatCh(ich,ich)%m(1,1), n_nas**2, mpi_real8, slranks(ich), mpi_comm_world, ierr)
+      call bcast_r8(op%MatCh(ich,ich)%m, size(op%MatCh(ich,ich)%m,kind=8), slranks(ich))
     end do
     call mpi_barrier(mpi_comm_world, ierr)
 #endif
@@ -890,7 +863,7 @@ contains
                                 &bra%GetN3(),bra%GetL3(),j3_2)
                             i_ket = jac2%GetNASIndex(ket%GetN12(),ket%GetL12(),ket%GetS12(),j45_2,ket%GetT12(),&
                                 &ket%GetN3(),ket%GetL3(),j6_2)
-                            if(i_bra * i_ket ==0) cycle
+                            if(i_bra == 0 .or. i_ket == 0) cycle
                             me = me + (-1.d0)**((JJ+J+2*Sbra)/2) * dble(JJ+1) * &
                                 & sixj%Get(2*Lbra, Sbra, JJ, Sket, 2*Lket, 2*rank) * &
                                 & ls_to_jj(bra%GetL12(), bra%GetS12(), j12_2, bra%GetL3(), j3_2, Lbra, Sbra, JJ) * &
@@ -923,7 +896,7 @@ contains
     function ls_to_jj(l12, s12, j12, l3, j3, L, S, J) result(res)
       integer, intent(in) :: l12, s12, j12, l3, j3, L, S, J
       real(8) :: res
-      res = sqrt(dble((2*j12+1)*(j3+1)*(2*L+1)*(S+1))) * &
+      res = sqrt(dble(2*j12+1)*dble(j3+1)*dble(2*L+1)*dble(S+1)) * &
           & ninej%get(2*l12, 2*s12, 2*j12, 2*l3, 1, j3, 2*L, S, J)
     end function ls_to_jj
   end function SpinTensorDecomposition

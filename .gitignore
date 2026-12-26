@@ -2,3 +2,5 @@ exe/*.exe
 mod/
 obj/
 .DS_Store
+/tests/
+/exe/before-*.tar.gz

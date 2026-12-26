@@ -267,7 +267,7 @@ contains
             n_jac_as_nmax = n_jac_as_nmax + ChJac%cfp(NmaxJac)%GetNumberAStates()
             n_jac_nas_nmax= n_jac_nas_nmax+ ChJac%cfp(NmaxJac)%GetNumberNAStates()
           end do
-          if(n_jac_as_nmax * n_jac_nas_nmax == 0) cycle
+          if(n_jac_as_nmax == 0 .or. n_jac_nas_nmax == 0) cycle
           NChan = NChan + 1
           if(.not. set_mode) cycle
           this%JacNLcm2index(ichJac, Ncm, Lcm) = NChan
@@ -285,21 +285,98 @@ contains
     type(MACRO_ADD_SUFX(TransJac2LabChanIsospinNO2B)), intent(inout) :: this
     integer, intent(in) :: nthreads
     integer :: J, Jab, idx_channel, ichJac, Ncm, Lcm, E_cm, Jr, idx_jacobi, E_jac, idx_lab, tab, E_lab
-    integer :: m1, m2, m3
     type(ThreeBodyJacIsoChan), pointer :: ChJac
     TYPE(NONANTISYMMETRIZEDISOQNS3), POINTER :: NAS
     type(MACRO_ADD_SUFX(ThreeBodyLabQNs)), pointer :: labqns
     type(SingleParticleOrbitIsospin), pointer :: oa, ob, oc
     real(8) :: tc
+    ! Per OpenMP work item. At fixed energy and NAS, jc and lc are
+    ! channel constants, and nc and lit determine nit.
+    real(8),allocatable :: terms(:,:,:)
+    integer,allocatable :: stamp(:,:),nt(:,:)
+    integer :: key
 #if defined(single_precision) || defined(half_precision)
-    real(4), allocatable, save :: NASLab(:,:)
-#elif defined(double_precision)
+    integer :: ne,lev,ic,l,ii,ll,kk,nas0,as0,na,nb,nlab
+    integer, allocatable :: rows(:,:),cnt(:)
+    real(4),allocatable :: tmpmat(:,:),res(:,:)
+    J=this%ChLab%GetJ()
+    Jab=this%ChLab%GetJ12()
+    ! Keep SGEMM in FP32. For half, assignment to mat rounds once per coefficient.
+    ! CFP is block diagonal in oscillator energy. Each work item writes
+    ! disjoint rows at a fixed Jacobi channel and lab energy.
+    ne=this%GetNmax()
+    nlab=this%ChLab%GetNumberStates()
+    allocate(rows(nlab,0:ne),cnt(0:ne))
+    cnt=0
+    do l=1,nlab
+      labqns=>this%GetLab(l)
+      lev=labqns%Nmax
+      if(lev>ne)cycle
+      cnt(lev)=cnt(lev)+1
+      rows(cnt(lev),lev)=l
+    end do
+    !$omp parallel do collapse(2) num_threads(nthreads) schedule(dynamic,1) default(shared) &
+    !$omp & private(idx_channel,lev,ichJac,Ncm,Lcm,E_cm,ChJac,Jr,idx_jacobi,nas,E_jac,idx_lab,labqns,tab,oa,ob,oc,tc, &
+    !$omp & ii,ll,kk,nas0,as0,na,nb,tmpmat,res,ic,terms,stamp,nt,key)
+    do idx_channel=1,this%GetNumberChannels()
+      do lev=ne,0,-1
+        if(cnt(lev)==0)cycle
+        Ncm=this%GetNcm(idx_channel)
+        Lcm=this%GetLcm(idx_channel)
+        E_cm=2*Ncm+Lcm
+        E_jac=lev-E_cm
+        if(E_jac<0)cycle
+        ichJac=this%GetJacobiIndex(idx_channel)
+        ChJac=>this%SpJac%GetChannel(ichJac)
+        if(E_jac>ChJac%GetNmax())cycle
+        Jr=ChJac%GetJ()
+        na=ChJac%cfp(E_jac)%GetNumberNAStates()
+        nb=ChJac%cfp(E_jac)%GetNumberAStates()
+        if(na == 0 .or. nb == 0)cycle
+        nas0=0
+        as0=0
+        do ic=0,E_jac-1
+          nas0=nas0+ChJac%cfp(ic)%GetNumberNAStates()
+          as0=as0+ChJac%cfp(ic)%GetNumberAStates()
+        end do
+        ll=cnt(lev)
+        allocate(tmpmat(ll,na),res(ll,nb))
+        allocate(terms(2*(ne+2),0:ne,0:ne/2),stamp(0:ne,0:ne/2),nt(0:ne,0:ne/2))
+        stamp=0
+        tmpmat=0.0
+        do ii=1,na
+          key=ii
+          idx_jacobi=nas0+ii
+          nas=>ChJac%GetNAS(idx_jacobi)
+          do kk=1,ll
+            idx_lab=rows(kk,lev)
+            labqns=>this%GetLab(idx_lab)
+            tab=labqns%t12
+            if(tab/=nas%GetT12())cycle
+            oa=>labqns%o1
+            ob=>labqns%o2
+            oc=>labqns%o3
+            if(2*oa%n+oa%l+2*ob%n+ob%l-2*nas%GetN12()-nas%GetL12()<abs(jab-nas%GetJ12()))cycle
+            tc=func_tcoef(oa%n,oa%l,oa%j,ob%n,ob%l,ob%j,oc%n,oc%l,oc%j,jab,tab,&
+              & Ncm,Lcm,nas%GetN12(),nas%GetL12(),nas%GetS12(),nas%GetJ12(),nas%GetT12(),&
+              & nas%GetN3(),nas%GetL3(),nas%GetJ3(),Jr,J,terms,stamp,nt,key)
+            tmpmat(kk,ii)=real(tc)
+          end do
+        end do
+        call sgemm('N','N',ll,nb,na,1.0,tmpmat,ll,jpt(ichJac)%cfp(nas0+1,as0+1),size(jpt(ichJac)%cfp,1),0.0,res,ll)
+        do ii=1,nb
+          do kk=1,ll
+            this%Chan(idx_channel)%mat(rows(kk,lev),as0+ii)=res(kk,ii)
+          end do
+        end do
+        deallocate(tmpmat,res,terms,stamp,nt)
+      end do
+    end do
+    !$omp end parallel do
+
+#else
+    integer :: m1, m2, m3
     real(8), allocatable, save :: NASLab(:,:)
-#endif
-#ifdef half_precision
-    real(4), allocatable, save :: work(:,:)
-    !$omp threadprivate(work)
-#endif
     !$omp threadprivate(NASLab)
     real(8) :: time
     type(sys) :: s
@@ -311,11 +388,7 @@ contains
     !$omp do schedule(dynamic)
     do idx_channel = 1, this%GetNumberChannels()
       allocate( NASLab( this%ChLab%GetNumberStates(), this%Chan(idx_channel)%GetNumberNASJacCMStates()) )
-#if defined(single_precision) || defined(half_precision)
-      NASLab(:,:) = 0.0
-#elif defined(double_precision)
       NASLab(:,:) = 0.d0
-#endif
       Ncm = this%GetNcm(idx_channel)
       Lcm = this%GetLcm(idx_channel)
       E_cm = 2*Ncm + Lcm
@@ -337,11 +410,7 @@ contains
           tc = func_tcoef(oa%n, oa%l, oa%j, ob%n, ob%l, ob%j, oc%n, oc%l, oc%j, jab, tab, &
               & Ncm, Lcm, nas%GetN12(), nas%GetL12(), nas%GetS12(), nas%GetJ12(), nas%GetT12(), &
               & nas%GetN3(), nas%GetL3(), nas%GetJ3(), Jr, J)
-#if defined(single_precision) || defined(half_precision)
-          NASLab(idx_lab,idx_jacobi) = real(tc)
-#elif defined(double_precision)
           NASLab(idx_lab,idx_jacobi) = tc
-#endif
         end do
       end do
       !call timer%add(s%str("T coefficient NAS"), omp_get_wtime()-time)
@@ -350,25 +419,19 @@ contains
       m1 = size(NASLab,1)
       m2 = size(NASLab,2)
       m3 = this%Chan(idx_channel)%GetNumberASJacCMStates()
-#if defined(half_precision)
-      allocate(work( m1,m3 ))
-      call sgemm('n','n',m1,m3,m2,1.0,NASLab,m1,jpt(ichJac)%cfp(:m2,:m3),m2,0.0,work,m1)
-      this%Chan(idx_channel)%mat = work
-      deallocate(work)
-#elif defined(single_precision)
-      call sgemm('n','n',m1,m3,m2,1.0,NASLab,m1,jpt(ichJac)%cfp(:m2,:m3),m2,0.0,this%Chan(idx_channel)%mat,m1)
-#elif defined(double_precision)
       call dgemm('n','n',m1,m3,m2,1.d0,NASLab,m1,jpt(ichJac)%cfp(:m2,:m3),m2,0.d0,this%Chan(idx_channel)%mat,m1)
-#endif
       !call timer%add(s%str("T coefficient NAS->AS"), omp_get_wtime()-time)
       deallocate( NASLab )
     end do
     !$omp end do
     !$omp end parallel
+#endif
   contains
-    pure function func_tcoef(na,la,ja,nb,lb,jb,nc,lc,jc,Jab,tab,&
-          & Ncm, Lcm, n12, l12, s12, j12, t12, n3, l3, j3, jrel, J) result(r)
+    function func_tcoef(na,la,ja,nb,lb,jb,nc,lc,jc,Jab,tab,&
+          & Ncm, Lcm, n12, l12, s12, j12, t12, n3, l3, j3, jrel, J,terms,stamp,nt,key) result(r)
       use MyLibrary, only: hat
+      real(8),optional :: terms(:,0:,0:)
+      integer,optional :: stamp(0:,0:),nt(0:,0:),key
       integer, intent(in) :: na,la,ja,nb,lb,jb,nc,lc,jc,jab,tab
       integer, intent(in) :: Ncm, Lcm, n12,l12,s12,j12,t12,n3,l3,j3,jrel,J
       real(8) :: r
@@ -376,6 +439,7 @@ contains
       integer :: lab_min, lab_max, lab, lit_min, lit_max, lit, nit
       integer :: LLam_min, LLam_max, LLam, lam_min, lam_max, lam
       real(8) :: flab, flit, fLLam, flam
+      integer :: k
 
       r = 0.d0
       if(t12 /= tab) return
@@ -387,12 +451,18 @@ contains
 
         lit_min = max(iabs(lab-l12), iabs(jab-j12))
         lit_max = min(     lab+l12,       jab+j12, 2*na+la+2*nb+lb-2*n12-l12, 2*Ncm+lcm+2*n3+l3-2*nc-lc)
-        do lit = lit_min, lit_max
+        lit_min=lit_min+modulo(la+lb-l12-lit_min,2)
+        do lit = lit_min, lit_max, 2
           nit = (2*na + la + 2*nb + lb - 2*n12 - l12 - lit) / 2
           flit = tmbk_1%get(nit, lit, n12, l12, na, la, nb, lb, lab) * &
               & Lls%get(2*lit, 2*l12, 2*lab, 2*s12, 2*jab, 2*j12)
           if(abs(flit) < 1.d-16) cycle
 
+#if defined(single_precision) || defined(half_precision)
+          if(stamp(lit,nc)/=key) then
+            stamp(lit,nc)=key
+            nt(lit,nc)=0
+#endif
           LLam_min = max(iabs(2*j12-J), iabs(2*lit-jc), iabs(2*Lcm-j3))
           LLam_max = min(     2*j12+J,       2*lit+jc,       2*Lcm+j3)
           do LLam = LLam_min, LLam_max, 2
@@ -410,10 +480,21 @@ contains
                   & e3o3%get(2*Lcm, 2*l3, 2*lam, 1, LLam, j3) * &
                   & tmbk_2%get(ncm, lcm, n3, l3, nit, lit, nc, lc, lam)
               if(abs(flam) < 1.d-16) cycle
+#if defined(single_precision) || defined(half_precision)
+              nt(lit,nc)=nt(lit,nc)+1
+              terms(nt(lit,nc),lit,nc)=flam*fLLam
+#else
               r = r + flam * fLLam * flab * flit
+#endif
 
             end do
           end do
+#if defined(single_precision) || defined(half_precision)
+          end if
+          do k=1,nt(lit,nc)
+            r=r+terms(k,lit,nc)*flab*flit
+          end do
+#endif
         end do
       end do
       r = r * hat(ja) * hat(jb) * hat(jc) * hat(2*jab) * hat(2*s12) * hat(2*j12) * hat(j3) * hat(jrel) * &
@@ -444,7 +525,7 @@ contains
         n_phys = n_phys + jac%jpt(ch)%cfp(N)%GetNumberNAStates()
         n_orth = n_orth + jac%jpt(ch)%cfp(N)%GetNumberAStates()
       end do
-      if(n_phys * n_orth == 0) cycle
+      if(n_phys == 0 .or. n_orth == 0) cycle
       allocate(jpt(ch)%cfp(n_phys, n_orth))
       cfp = jac%jpt(ch)%GetCFPMat()
       do i = 1, n_orth

@@ -299,10 +299,10 @@ contains
     me = 0._dp
     chbra = this%ms%LSJTlj2idx(l12,s12,j12,t12,l3,(j3+1)/2)
     chket = this%ms%LSJTlj2idx(l45,s45,j45,t45,l6,(j6+1)/2)
-    if(chbra * chket == 0) return
+    if(chbra == 0 .or. chket == 0) return
     nbra = this%ms%alpha(chbra)%ns2i(n12,n3)
     nket = this%ms%alpha(chket)%ns2i(n45,n6)
-    if(nbra * nket == 0) return
+    if(nbra == 0 .or. nket == 0) return
     me = this%ch(chbra,chket)%v(nbra,nket) &
       & * (-1._dp) ** ((l45+l6-l12-l3)/2) &
       & * (1._dp/sqrt(3._dp))**3 * this%LEC &
@@ -1189,56 +1189,81 @@ contains
     use NdSpline
     class(ChEFT3NIntHO), intent(inout) :: this
     real(dp), intent(out) :: time_intrp, time_trans
-    real(dp), allocatable :: ovlp_bra(:,:), ovlp_ket(:,:), work(:,:), f1d(:)
-    integer :: chbra, chket, l12, l3, l45, l6
-    integer :: nb, nk, m
-    real(dp), allocatable :: Bp(:,:), Bq(:,:), coefs(:,:)
+    real(dp), allocatable :: work(:,:), f1d(:)
+    integer :: chbra, chket, l12, l3
+    integer :: nb, nk
+    real(dp), allocatable :: Bp(:,:), Bq(:,:)
     type(ModelSpace), pointer :: ms
     integer, parameter :: k = 4
     type(spline) :: sp
-    integer :: i, j
+    integer :: i
     !$ real(dp) :: t1
-    time_intrp = 0._dp
-    time_trans = 0._dp
-    ms => vmom%ms
-    if(interpolate) then
-      do chbra = 1, ms%Nalpha
-        l12 = ms%alpha(chbra)%l12
-        l3  = ms%alpha(chbra)%l3
-        nb  = ms%alpha(chbra)%nho
-        if(nb < 1) cycle
-
-        do chket = 1, chbra
-          l45 = ms%alpha(chket)%l12
-          l6  = ms%alpha(chket)%l3
-          nk  = ms%alpha(chket)%nho
-          if(nk < 1) cycle
-          if(vmom%ch(chbra,chket)%zero) cycle
-          !$ t1 = omp_get_wtime()
-          allocate(f1d((ms%Np*ms%Nq)**2), coefs(ms%Np*ms%Nq, ms%Np*ms%Nq))
-          f1d = reshape(vmom%ch(chbra,chket)%v, shape(f1d))
-          call sp%init([k,k,k,k], [ms%Np,ms%Nq,ms%Np,ms%Nq], [ms%Pmom(:)%p, ms%Qmom(:)%p, ms%Pmom(:)%p, ms%Qmom(:)%p], f1d)
-          deallocate(f1d)
-          coefs = reshape(sp%get_coefs(), shape(coefs))
-          Bp = sp%get_Bmatrix(1,kmesh)
-          Bq = sp%get_Bmatrix(2,kmesh)
-          call sp%fin()
-          allocate(ovlp_bra(nb,ms%Npq))
-          allocate(ovlp_ket(nk,ms%Npq))
-          call GetOverlapMomRegHO(ovlp_bra, transpose(Bp), transpose(Bq), ms%alpha(chbra)%n12, ms%alpha(chbra)%n3, l12, l3)
-          call GetOverlapMomRegHO(ovlp_ket, transpose(Bp), transpose(Bq), ms%alpha(chket)%n12, ms%alpha(chket)%n3, l45, l6)
-          !$ time_intrp = time_intrp + (omp_get_wtime() - t1)
-
-          !$ t1 = omp_get_wtime()
-          allocate(work(vmom%ms%Npq,nk))
-          call dgemm('n','t',ms%Npq,nk,ms%Npq,1._dp,coefs,ms%Npq,ovlp_ket,nk,0._dp,work,ms%Npq)
-          call dgemm('n','n',nb,nk,ms%Npq,1._dp,ovlp_bra,nb,work,ms%Npq,0._dp,this%Ch(chbra,chket)%v,nb)
-          deallocate(coefs,work,ovlp_bra,ovlp_ket)
-          this%Ch(chket,chbra)%v = transpose(this%Ch(chbra,chket)%v)
-          !$ time_trans = time_trans + (omp_get_wtime() - t1)
-
+    type channel_overlap
+      real(dp),allocatable:: w(:,:)
+    end type
+    type(channel_overlap),allocatable:: ov(:)
+    real(dp),allocatable:: pp(:,:),qq(:,:),buf(:,:),aux(:,:)
+    integer np,nq,info
+    integer,allocatable:: ipiv(:)
+    time_intrp=0
+    time_trans=0
+    ms=>vmom%ms
+    if(interpolate)then
+      !$ t1=omp_get_wtime()
+      ! Move both spline solves onto each HO overlap (transpose solve).
+      ! Keep the original p-fast reshape used by the 4-D spline.
+      np=ms%Np
+      nq=ms%Nq
+      allocate(f1d(np*nq),ov(ms%Nalpha))
+      f1d=0d0
+      call sp%init([k,k],[np,nq],[ms%Pmom(:)%p,ms%Qmom(:)%p],f1d)
+      Bp=sp%get_Bmatrix(1,kmesh)
+      Bq=sp%get_Bmatrix(2,kmesh)
+      pp=sp%get_Bmatrix(1,ms%Pmom(:)%p)
+      qq=sp%get_Bmatrix(2,ms%Qmom(:)%p)
+      call sp%fin()
+      !$omp parallel do private(nb,l12,l3,i,buf,aux,ipiv,info) schedule(dynamic)
+      do chbra=1,ms%Nalpha
+        nb=ms%alpha(chbra)%nho
+        if(nb<1)cycle
+        if(all(vmom%ch(chbra,:)%zero).and.all(vmom%ch(:,chbra)%zero))cycle
+        l12=ms%alpha(chbra)%l12
+        l3=ms%alpha(chbra)%l3
+        allocate(ov(chbra)%w(nb,ms%Npq),buf(np,nq),ipiv(max(np,nq)))
+        call GetOverlapMomRegHO(ov(chbra)%w,transpose(Bp),transpose(Bq),ms%alpha(chbra)%n12,ms%alpha(chbra)%n3,l12,l3)
+        do i=1,nb
+          buf=reshape(ov(chbra)%w(i,:),[np,nq])
+          aux=pp
+          call dgesv(np,nq,aux,np,ipiv,buf,np,info)
+          if(info/=0)error stop 'Singular 3NF spline system'
+          buf=transpose(buf)
+          aux=qq
+          call dgesv(nq,np,aux,nq,ipiv,buf,nq,info)
+          if(info/=0)error stop 'Singular 3NF spline system'
+          ov(chbra)%w(i,:)=reshape(transpose(buf),[np*nq])
+          buf=transpose(buf)
+        end do
+        deallocate(buf,aux,ipiv)
+      end do
+      !$omp end parallel do
+      !$ time_intrp=omp_get_wtime()-t1
+      !$ t1=omp_get_wtime()
+      !$omp parallel do private(nb,nk,chket,work) schedule(dynamic)
+      do chbra=1,ms%Nalpha
+        nb=ms%alpha(chbra)%nho
+        if(nb<1)cycle
+        do chket=1,chbra
+          nk=ms%alpha(chket)%nho
+          if(nk<1.or.vmom%ch(chbra,chket)%zero)cycle
+          allocate(work(ms%Npq,nk))
+          call dgemm('n','t',ms%Npq,nk,ms%Npq,1._dp,vmom%ch(chbra,chket)%v,ms%Npq,ov(chket)%w,nk,0._dp,work,ms%Npq)
+          call dgemm('n','n',nb,nk,ms%Npq,1._dp,ov(chbra)%w,nb,work,ms%Npq,0._dp,this%Ch(chbra,chket)%v,nb)
+          deallocate(work)
+          this%Ch(chket,chbra)%v=transpose(this%Ch(chbra,chket)%v)
         end do
       end do
+      !$omp end parallel do
+      !$ time_trans=omp_get_wtime()-t1
       return
     end if
   end subroutine TransformMomToHO

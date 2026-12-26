@@ -275,7 +275,7 @@ contains
 
   subroutine FinTCoefs(this)
     class(TCoefsIso), intent(inout) :: this
-    if(this%GetNumberLabStates() * this%GetNumberRelCMStates() == 0) return
+    if(this%GetNumberLabStates() == 0 .or. this%GetNumberRelCMStates() == 0) return
     deallocate(this%mat)
     deallocate(this%RelCMIndex)
     deallocate(this%LabIndex)
@@ -317,7 +317,7 @@ contains
       cnt = cnt + 1
     end do
     this%NumberRelCMStates = cnt
-    if(this%GetNumberLabStates() * this%GetNumberRelCMStates() == 0) return
+    if(this%GetNumberLabStates() == 0 .or. this%GetNumberRelCMStates() == 0) return
     allocate(this%mat( this%GetNumberRelCMStates(), this%GetNumberLabStates() ))
     allocate(this%RelCMIndex( this%GetNumberRelCMStates() ))
     allocate(this%LabIndex( this%GetNumberLabStates() ))
@@ -431,7 +431,7 @@ contains
       call this%N2max(N)%fin()
     end do
     deallocate(this%N2max)
-    if(this%GetNumberRelCMStates() * this%GetNumberLabStates() == 0) return
+    if(this%GetNumberRelCMStates() == 0 .or. this%GetNumberLabStates() == 0) return
     deallocate(this%RelCM)
     this%labels2n => null()
     this%iphase => null()
@@ -462,7 +462,7 @@ contains
     allocate(this%N2max(0:Nmax))
     call set_rel_cm( this, Jmax, this%NumberRelCMStates, .false. )
     this%NumberLabStates = chan%GetNumberStates()
-    if(this%GetNumberRelCMStates() * this%GetNumberLabStates() == 0) return
+    if(this%GetNumberRelCMStates() == 0 .or. this%GetNumberLabStates() == 0) return
     this%labels2n => chan%labels2n
     this%iphase => chan%iphase
     this%Index2a => chan%n2label1
@@ -639,7 +639,7 @@ contains
     tc => channel%N2max(Nmax)
     idx_relcm = tc%RelCMQNs2Idx(ncm, lcm, nrel, lrel, s, jrel)
     idx_lab = tc%LabIndex2Idx(a,b)
-    if(idx_relcm * idx_lab == 0) return
+    if(idx_relcm == 0 .or. idx_lab == 0) return
     phase = tc%LabIndex2Phase(a,b)
     res = tc%mat(idx_relcm, idx_lab) * dble(phase)
   end function GetMatrixElement

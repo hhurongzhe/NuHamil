@@ -137,6 +137,8 @@ contains
       return
     end if
 
+    fv = U%GetFileName(jac,params%hw,s%str("NNNint"),params,params%lambda)
+    fut = U%GetFileName(jac,params%hw,s%str("UT"),params,params%lambda)
     if(s%isfile(fv) .and. s%isfile(fut)) then
       call jac%fin()
       return
@@ -473,24 +475,8 @@ contains
     call opjac_3b%init(chbra,chket,opname)
     if(.not. params%NN_only .and. params%renorm%val /= "bare") then
 
-      futbra = ut%GetFileName(chbra,params%hw_target,s%str("UT"),params%genuine_3bf, params%regulator, &
-          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-          & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-          & params%path_to_tmp_dir)
-      futket = ut%GetFileName(chket,params%hw_target,s%str("UT"),params%genuine_3bf, params%regulator, &
-          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-          & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-          & params%path_to_tmp_dir)
-      if(params%hw_conversion) then
-        futbra = ut%GetFileName(chbra,params%hw,s%str("UT"),params%genuine_3bf, params%regulator, &
-            & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-            & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-            & params%path_to_tmp_dir)
-        futket = ut%GetFileName(chket,params%hw,s%str("UT"),params%genuine_3bf, params%regulator, &
-            & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-            & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-            & params%path_to_tmp_dir)
-      end if
+      futbra = ut%GetFileName(chbra,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
+      futket = ut%GetFileName(chket,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
       ex = s%isfile(futbra, s%str('In set_three_body_jac_operator_isospin'))
       ex = s%isfile(futket, s%str('In set_three_body_jac_operator_isospin'))
       if(.not. calc_bra) then
@@ -1381,19 +1367,18 @@ contains
     if(params%tbra /= params%tket) return
     Nmax = GetRampNmax(params%jket, params%ramp)
     f = jac%GetFileName(params%jket, params%pket, params%tket, Nmax, params%path_to_tmp_dir)
-    fv = ut%GetFileName(jac,params%hw,s%str("NNNint"),params%genuine_3bf, params%regulator, &
-        & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-        & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-        & params%path_to_tmp_dir)
-    fut = ut%GetFileName(jac,params%hw,s%str("UT"),params%genuine_3bf, params%regulator, &
-        & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-        & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-        & params%path_to_tmp_dir)
+
 
     if(.not. s%isfile(f)) then
       write(*,*) "cfp file is not found! Do actual calcualtions first!"
       return
     end if
+    call jac%init(params%hw, params%jket, params%pket, params%tket, Nmax, params%path_to_tmp_dir)
+    open(runit,file=f%val,status='old',form='unformatted',access='stream')
+    call jac%readf(params%hw,runit,Nmax)
+    close(runit)
+    fv = ut%GetFileName(jac,params%hw,s%str("NNNint"),params,params%lambda)
+    fut = ut%GetFileName(jac,params%hw,s%str("UT"),params,params%lambda)
     if(.not. s%isfile(fv)) then
       write(*,*) "3N int file is not found! Do actual calcualtions first!"
       return
@@ -1402,10 +1387,7 @@ contains
       write(*,*) "3N unitrary transformation file is not found! Do actual calcualtions first!"
       return
     end if
-    call jac%init(params%hw, params%jket, params%pket, params%tket, Nmax, params%path_to_tmp_dir)
-    open(runit,file=f%val,status='old',form='unformatted',access='stream')
-    call jac%readf(params%hw,runit,Nmax)
-    close(runit)
+
 
     call vtot%init(jac,jac,s%str("hamil"))
     call ut%init(jac,jac,s%str("UT"))
@@ -1632,16 +1614,7 @@ contains
     op2_sub = op2
     input%renorm=params%renorm
     call op2_sub%evolve(input, chjac%GetNmax(), chjac%GetNmax())
-    fut = ut%GetFileName(chjac,params%hw_target,s%str("UT"),params%genuine_3bf, params%regulator, &
-        & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-        & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-        & params%path_to_tmp_dir)
-    if(params%hw_conversion) then
-      fut = ut%GetFileName(chjac,params%hw,s%str("UT"),params%genuine_3bf, params%regulator, &
-          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-          & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-          & params%path_to_tmp_dir)
-    end if
+    fut = ut%GetFileName(chjac,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
     ex = s%isfile(fut, s%str('In set_three_body_jac_operator_isospin'))
     open(iut, file=fut%val, form='unformatted', access='stream')
     select case(opname%val)

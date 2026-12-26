@@ -43,14 +43,8 @@ contains
       write(*,*) "Initialize 'U' before calling SetNNNForce: NNNForceHOIsospin.F90"
       return
     end if
-    fv =  U%GetFileName(jac,params%hw,s%str('NNNint'),params%genuine_3bf, params%regulator, &
-        & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-        & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-        & params%path_to_tmp_dir)
-    fut = U%GetFileName(jac,params%hw,s%str('UT'),params%genuine_3bf, params%regulator, &
-        & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-        & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-        & params%path_to_tmp_dir)
+    fv =  U%GetFileName(jac,params%hw,s%str('NNNint'),params,params%lambda)
+    fut = U%GetFileName(jac,params%hw,s%str('UT'),params,params%lambda)
 
     if(s%isfile(fv) .and. s%isfile(fut)) then
       open(runit,file=fv%val,status='old',form='unformatted',access='stream')
@@ -65,14 +59,28 @@ contains
       return
     end if
 
-    call set_nnn_force_ho_isospin(this,U, params)
-    open(wunit,file=fv%val,status='replace',form='unformatted',access='stream')
-    call this%writef(wunit)
-    close(wunit)
+    if(params%renorm%val == 'bare') then
+      ! Avoid subtracting a rounded NN cache from the in-memory interaction.
+      ! Reset both outputs even if the caller reuses an initialized channel.
+      call U%eye(jac%GetNumberAStates())
+      this%m = 0.d0
+      if(params%genuine_3bf .and. jac%GetJ() <= params%j3max_initial_3nf) then
+        call set_genuine_three_body_interaction(this, params)
+      end if
+    else
+      call set_nnn_force_ho_isospin(this,U, params)
+    end if
+    if(.not.s%isfile(fv)) then
+      open(wunit,file=fv%val,status='new',form='unformatted',access='stream')
+      call this%writef(wunit)
+      close(wunit)
+    end if
 
-    open(wunit,file=fut%val,status='replace',form='unformatted',access='stream')
-    call U%writef(wunit)
-    close(wunit)
+    if(.not.s%isfile(fut)) then
+      open(wunit,file=fut%val,status='new',form='unformatted',access='stream')
+      call U%writef(wunit)
+      close(wunit)
+    end if
   end subroutine SetNNNForce
 
   subroutine set_nnn_force_ho_isospin(this, U, params)
@@ -142,12 +150,6 @@ contains
     end if
     h = T_jac%DMat + vnn_jac%DMat + v3n_jac%DMat
 
-    call diag%init(h)
-    call diag%DiagSym(h)
-    ndim = min(5,size(diag%eig%v))
-    write(*,"(a, i4, a, 5f12.6)") "myrank=", myrank, ", Eigen values of original 3-body H:    ", &
-        & diag%eig%v(1:ndim)
-    call diag%fin()
     if(params%renorm%val == 'srg') then
       select case( params%srg_generator%val )
       case( "kinetic" )
@@ -173,6 +175,13 @@ contains
       else
         call three_body_srg_evolution(h, Generator, U%DMat, params%lambda, params%Nmax_srg_edge)
       end if
+    else
+      call diag%init(h)
+      call diag%DiagSym(h)
+      ndim = min(5,size(diag%eig%v))
+      write(*,"(a, i4, a, 5f12.6)") "myrank=", myrank, ", Eigen values of original 3-body H:    ", &
+          & diag%eig%v(1:ndim)
+      call diag%fin()
     end if
     this%DMat = h - T_jac%DMat - vnn_sub_jac%DMat
     call v3n_jac%fin()
@@ -198,14 +207,8 @@ contains
       integer :: cached_unit = 302
 
       call ut_cached%init(jac, jac, s%str('UT'))
-      fv_cached = ut_cached%GetFileName(jac,params%hw,s%str('NNNint'),params%genuine_3bf, params%regulator, &
-          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-          & lambda_cached, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-          & params%path_to_tmp_dir)
-      fut_cached = ut_cached%GetFileName(jac,params%hw,s%str('UT'),params%genuine_3bf, params%regulator, &
-          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-          & lambda_cached, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-          & params%path_to_tmp_dir)
+      fv_cached = ut_cached%GetFileName(jac,params%hw,s%str('NNNint'),params,lambda_cached)
+      fut_cached = ut_cached%GetFileName(jac,params%hw,s%str('UT'),params,lambda_cached)
 
       if(.not. s%isfile(fv_cached)) then
         cached_input = params
@@ -219,7 +222,7 @@ contains
         call vnn_cached_jac%set(vnn_cached_rel)
         call v3_cached%init(jac, jac, s%str('NNNint'))
         v3_cached%DMat = h_cached - T_jac%DMat - vnn_cached_jac%DMat
-        open(cached_unit,file=fv_cached%val,status='replace',form='unformatted',access='stream')
+        open(cached_unit,file=fv_cached%val,status='new',form='unformatted',access='stream')
         call v3_cached%writef(cached_unit)
         close(cached_unit)
         call v3_cached%fin()
@@ -231,7 +234,7 @@ contains
 
       if(.not. s%isfile(fut_cached)) then
         ut_cached%DMat = u_cached
-        open(cached_unit,file=fut_cached%val,status='replace',form='unformatted',access='stream')
+        open(cached_unit,file=fut_cached%val,status='new',form='unformatted',access='stream')
         call ut_cached%writef(cached_unit)
         close(cached_unit)
       end if
@@ -282,11 +285,12 @@ contains
     type(ThreeBodyJacIsoChan), pointer :: ms
     real(8) :: lc, alpha
     type(SRGSolver) :: sol
-    type(EigenSolSymD) :: diag
+    real(8) :: spectra(5,2)
+    logical :: first_segment
     integer :: ndim, n_zero, ket
     integer, allocatable :: rhs_zero_term(:)
 
-    if(size(h%m) == 0) return
+    if(size(h%m,kind=8) == 0) return
     lc = lambda * hc / dsqrt(2.d0 * m_proton * m_neutron / (m_proton + m_neutron))
     alpha = (1.d0 / lc) ** 4.d0
 
@@ -305,20 +309,24 @@ contains
       rhs_zero_term(n_zero) = ket
     end do
 
+    first_segment = .true.
+    if (present(alpha_start)) first_segment = alpha_start == 0.d0
     call sol%init(h, 'Hflow')
     !call sol%init(h, 'Hflow', atol=1.d-6, rtol=1.d-7)
-    if(n_zero==0) call sol%SRGFlow(h, gen%DMat, alpha, alpha_start=alpha_start, h_reference=h_reference)
-    if(n_zero> 0) call sol%SRGFlow(h, gen%DMat, alpha, rhs_zero_term, alpha_start, h_reference)
+    if(n_zero==0) call sol%SRGFlow(h, gen%DMat, alpha, alpha_start=alpha_start, h_reference=h_reference, spectra=spectra)
+    if(n_zero> 0) call sol%SRGFlow(h, gen%DMat, alpha, rhs_zero_term, alpha_start, h_reference, spectra)
     h = sol%h
     U = sol%U
     if(present(alpha_start)) alpha_start = alpha
     call sol%fin()
-    call diag%init(h)
-    call diag%DiagSym(h)
-    ndim = min(5,size(diag%eig%v))
+    ! The two eigensystems used to construct U also supply the diagnostics.
+    ndim = min(5,size(h%m,1))
+    if (first_segment) then
+      write(*,"(a, i4, a, 5f12.6)") "myrank=", myrank, ", Eigen values of original 3-body H:    ", &
+          & spectra(1:ndim,1)
+    end if
     write(*,"(a, i4, a, 5f12.6)") "myrank=", myrank, ", Eigen values of 3-body H (after SRG): ", &
-        & diag%eig%v(1:ndim)
-    call diag%fin()
+        & spectra(1:ndim,2)
   end subroutine three_body_srg_evolution
 
   subroutine set_genuine_three_body_interaction(this, params,verbose)
@@ -400,7 +408,7 @@ contains
   end subroutine set_nnn_interaction_chEFT_n3lo
 
   subroutine multiply_non_local_regulator_hospace(this, jac, params, verbose)
-    use MyLibrary, only: gauss_legendre
+    use MyLibrary, only: gauss_legendre,hc
     use NuHamilInput, only: InputParameters
     type(DMat), intent(inout) :: this
     type(ThreeBodyJacIsoChan), intent(in) :: jac
@@ -415,6 +423,9 @@ contains
     integer :: wunit=20
     type(str) :: fn
     type(sys) :: s
+    real(8),allocatable:: kernel(:,:),pairs(:,:),folded(:,:)
+    integer,allocatable:: ids(:,:,:)
+    integer ii,jj,nn,ll,mm,idx,maxn
     north = jac%GetNumberAStates()
     nphys = jac%GetNumberNAStates()
     if(north < 1 .or. nphys < 1) return
@@ -425,7 +436,37 @@ contains
     allocate(p(NMesh), pw(NMesh))
     call gauss_legendre(pmin,pmax,p,pw,Nmesh)
     call store_radial_wf()
+    ! Tabulate each unordered radial pair once. The double integral
+    ! becomes a dot product against the regulator applied to one pair.
+    maxn=jac%GetNmax()
+    allocate(kernel(NMesh,NMesh),ids(0:maxn/2,0:maxn/2,0:maxn))
+    ids=0
+    idx=0
+    do ll=0,maxn
+      do nn=0,(maxn-ll)/2
+        do mm=0,nn
+          idx=idx+1
+          ids(nn,mm,ll)=idx
+          ids(mm,nn,ll)=idx
+        end do
+      end do
+    end do
+    allocate(pairs(NMesh,idx),folded(NMesh,idx))
+    do ll=0,maxn
+      do nn=0,(maxn-ll)/2
+        do mm=0,nn
+          pairs(:,ids(nn,mm,ll))=pw*Radial(:,nn,ll)*Radial(:,mm,ll)
+        end do
+      end do
+    end do
+    do ii=1,NMesh
+      do jj=1,NMesh
+        kernel(jj,ii)=exp(-(0.5d0*(p(ii)**2+p(jj)**2)*hc**2/params%lambda_3nf_nonlocal**2)**params%RegulatorPower)
+      end do
+    end do
+    call dgemm('N','N',NMesh,idx,NMesh,1d0,kernel,NMesh,pairs,NMesh,0d0,folded,NMesh)
     work = non_local_regulator_ho_mat()
+    deallocate(ids,kernel,pairs,folded)
     call release_radial_wf()
     deallocate(p, pw)
 
@@ -479,22 +520,13 @@ contains
       ! < n12 LL n3 l | F | n45 LL n6 l >, F is non-local regulator.
       use MyLibrary, only: hc
       integer, intent(in) :: n12, n45, LL, n3, n6, l
-      real(8) :: f, ex
+      real(8) :: f
       integer :: i, k
-      real(8) :: pi, pk, wi, wk
 
-      f = 0.d0
-      do i = 1, size(p)
-        pi = p(i)
-        wi = pw(i)
-        do k = 1, size(p)
-          pk = p(k)
-          wk = pw(k)
-          ex = - ( 0.5d0 * (pi**2 + pk**2) * hc**2 / params%lambda_3nf_nonlocal**2 )**params%RegulatorPower
-          f = f + wi * wk * Radial(i,n12,LL) * Radial(k,n3,l) * &
-              &   exp(ex) * Radial(i,n45,LL) * Radial(k,n6,l)
-        end do
-      end do
+      i=ids(n12,n45,LL)
+      k=ids(n3,n6,l)
+      if(min(i,k)==0)error stop 'Invalid 3NF radial pair'
+      f=dot_product(folded(:,i),pairs(:,k))
     end function non_local_regulator
 
     subroutine store_radial_wf()

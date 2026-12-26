@@ -146,13 +146,13 @@ contains
     chbra = this%ms%LSJTlj2idx(l12,s12,j12,t12,l3,(j3+1)/2)
     chket = this%ms%LSJTlj2idx(l45,s45,j45,t45,l6,(j6+1)/2)
     if(this%MatCH(chbra,chket)%zero) return
-    if(chbra * chket == 0) then
+    if(chbra == 0 .or. chket == 0) then
       write(*,*) "Warning in GetMEFromQuantumNumbers channel, something might be wrong"
       return
     end if
     bra = this%ms%alpha(chbra)%ns2i(n12,n3)
     ket = this%ms%alpha(chket)%ns2i(n45,n6)
-    if(bra * ket == 0) then
+    if(bra == 0 .or. ket == 0) then
       write(*,*) "Warning in GetMEFromQuantumNumbers radial, something might be wrong"
       return
     end if
@@ -172,6 +172,7 @@ contains
     Jtot = this%ms%Jtot
     Ttot = this%ms%Ttot
     allocate(this%MatCh(this%ms%Nalpha, this%ms%Nalpha))
+    !$omp parallel do private(chket) schedule(dynamic,1)
     do chbra = 1, this%ms%Nalpha
       do chket = 1, chbra
         select case(term_name)
@@ -188,6 +189,7 @@ contains
         end select
       end do
     end do
+    !$omp end parallel do
 #ifndef MPI
     write(*,"(3a,f12.6,a)") "# Local 3NF, set ", trim(term_name), ": ", omp_get_wtime()-time, " sec"
 #endif
@@ -1022,31 +1024,37 @@ contains
   function transform_xis_to_ho(nxis,xis,chbra,chket,v) result(mat)
     integer, intent(in) :: nxis
     type(Coordinates), intent(in) :: xis(:)
-    type(PWChan), intent(in) :: chbra, chket
+    type(PWChan), intent(in) :: chbra,chket
     type(DVec), intent(in) :: v
-    type(DMat) :: mat, m, ovlp_bra, ovlp_ket
-    real(8) :: c
-    integer :: i, i1, i2
-
-    ovlp_bra = get_overlap_xis_ho(nxis, xis, chbra)
-    ovlp_ket = get_overlap_xis_ho(nxis, xis, chket)
-    m = ovlp_bra%t()
-    !$omp parallel
-    !$omp do private(i, i1, i2, c)
-    do i = 1, v%n_size
-      i1 = xis(i)%i1
-      i2 = xis(i)%i2
-      c = v%v(i) * rw_mesh(i1) * rw_mesh(i2)
-      m%m(:,i) = m%m(:,i) * c
+    type(DMat) :: mat
+    integer i,j,k,b,a,r,q,m
+    real(8),allocatable:: x(:,:),y(:,:),tmp(:,:),z(:,:)
+    m=NMesh_r
+    ! The second radial grid index varies fastest. Contract each axis
+    ! once for all radial pairs, then gather the allowed HO states.
+    if(nxis/=m*m)error stop 'Expected a square radial grid'
+    a=maxval(chbra%n12)+1
+    b=maxval(chket%n12)+1
+    q=a*b
+    allocate(x(m,q),y(m,q),tmp(m,q),z(q,q))
+    do j=0,b-1
+      do i=0,a-1
+        k=1+i+a*j
+        x(:,k)=rw_mesh*radial_ho_wf(:,i,chbra%l12)*radial_ho_wf(:,j,chket%l12)
+        y(:,k)=rw_mesh*radial_ho_wf(:,i,chbra%l3)*radial_ho_wf(:,j,chket%l3)
+      end do
     end do
-    !$omp end do
-    !$omp end parallel
-    mat = m * ovlp_ket
-    call ovlp_bra%fin()
-    call ovlp_ket%fin()
-    call m%fin()
+    call dgemm('N','N',m,q,m,1d0,v%v,m,x,m,0d0,tmp,m)
+    call dgemm('T','N',q,q,m,1d0,y,m,tmp,m,0d0,z,q)
+    call mat%ini(chbra%Nho,chket%Nho)
+    do j=1,chket%Nho
+      do i=1,chbra%Nho
+        r=1+chbra%n3(i)+a*chket%n3(j)
+        k=1+chbra%n12(i)+a*chket%n12(j)
+        mat%m(i,j)=z(r,k)
+      end do
+    end do
   end function transform_xis_to_ho
-
   function transform_xis_to_ho_old(nxis,xis,chbra,chket,v) result(mat)
     integer, intent(in) :: nxis
     type(Coordinates), intent(in) :: xis(:)
@@ -1511,6 +1519,20 @@ contains
     integer :: i, j, x
     real(8) :: s, r1, r2, r, p, w, costh, wcosth, mpi
 
+    real(8),allocatable:: fone(:,:),ftwo(:,:)
+    ! The radial integrals are independent of Legendre order x.
+    allocate(fone(NMesh_cos,size(xis)),ftwo(NMesh_cos,size(xis)))
+    !$omp parallel do private(j,r1,r2,r)
+    do i=1,size(xis)
+      r1=xis(i)%x1/sqrt(2.d0)
+      r2=xis(i)%x2*sqrt(1.5d0)
+      do j=1,NMesh_cos
+        r=sqrt(r1**2+r2**2-2.d0*r1*r2*cos_mesh(j))
+        fone(j,i)=f1_func(r,lambda,power)
+        ftwo(j,i)=f2_func(r,lambda,power)
+      end do
+    end do
+    !$omp end parallel do
     mpi = m_pi / hc
     allocate(fkx(0:2,0:L))
 
@@ -1545,7 +1567,7 @@ contains
       fkx(1,x)%v(:) = 0.d0
 
       !$omp parallel
-      !$omp do private(i, r1, r2, s, costh, wcosth, r)
+      !$omp do private(i, j, r1, r2, s, costh, wcosth, r)
       do i = 1, size(xis)
         r1 = xis(i)%x1 / sqrt(2.d0)
         r2 = xis(i)%x2 * sqrt(1.5d0)
@@ -1555,7 +1577,7 @@ contains
           costh = cos_Mesh(j)
           wcosth = cosw_Mesh(j)
           r = sqrt(r1**2 + r2**2 - 2.d0*r1*r2*costh)
-          s = s + wcosth * legendre_polynomial(x,costh) * f1_func(r, lambda, power) / r
+          s = s + wcosth * legendre_polynomial(x,costh) * fone(j,i) / r
         end do
         fkx(1,x)%v(i) = s * 0.5d0
       end do
@@ -1569,7 +1591,7 @@ contains
       fkx(2,x)%v(:) = 0.d0
 
       !$omp parallel
-      !$omp do private(i, r1, r2, s, costh, wcosth, r)
+      !$omp do private(i, j, r1, r2, s, costh, wcosth, r)
       do i = 1, size(xis)
         r1 = xis(i)%x1 / sqrt(2.d0)
         r2 = xis(i)%x2 * sqrt(1.5d0)
@@ -1579,7 +1601,7 @@ contains
           costh = cos_Mesh(j)
           wcosth = cosw_Mesh(j)
           r = sqrt(r1**2 + r2**2 - 2.d0*r1*r2*costh)
-          s = s + wcosth * legendre_polynomial(x,costh) * f2_func(r, lambda, power) / r**2
+          s = s + wcosth * legendre_polynomial(x,costh) * ftwo(j,i) / r**2
         end do
         fkx(2,x)%v(i) = s * 0.5d0
       end do

@@ -242,7 +242,7 @@ contains
         ibra = ch_averaged%GetIndex(i1, i2, i3, t12)
         iket = ch_averaged%GetIndex(i4, i5, i6, t45)
         phase = ch_averaged%GetPhase(i1,i2,i3,t12) * ch_averaged%GetPhase(i4,i5,i6,t45)
-        if(ibra * iket == 0) cycle
+        if(ibra == 0 .or. iket == 0) cycle
 #if defined(half_precision)
         tmp(ibra, iket) = v_ch%v(idx1d(bra,ket)) * real(phase) * real(jtot+1) + tmp(ibra,iket)
 #elif defined(single_precision)
@@ -419,7 +419,7 @@ contains
     chan => this%ms%GetChannel(ch)
     bra = chan%TNcAB2Index(t12,isps%orb(i3)%n,i1,i2)
     ket = chan%TNcAB2Index(t45,isps%orb(i6)%n,i4,i5)
-    if(bra * ket == 0) return
+    if(bra == 0 .or. ket == 0) return
     phase = dble( chan%iphase(t12,isps%orb(i3)%n,i1,i2) * chan%iphase(t45,isps%orb(i6)%n,i4,i5) )
 #if defined(single_precision) || defined(half_precision)
     r = this%MatCh(ch)%v(idx1d(bra,ket)) * real(phase)
@@ -460,7 +460,7 @@ contains
     chan => this%ms%GetChannel(ch)
     bra = chan%TNcAB2Index(t12,isps%orb(i3)%n,i1,i2)
     ket = chan%TNcAB2Index(t45,isps%orb(i6)%n,i4,i5)
-    if(bra * ket == 0) return
+    if(bra == 0 .or. ket == 0) return
     phase = dble( chan%iphase(t12,isps%orb(i3)%n,i1,i2) * chan%iphase(t45,isps%orb(i6)%n,i4,i5) )
 #if defined(single_precision) || defined(half_precision)
     this%MatCh(ch)%v(idx1d(bra,ket)) = real(phase) * me
@@ -643,6 +643,15 @@ contains
     integer :: p123, p456, t123
     integer :: cnt, nrest
     integer :: J, t12, t45
+    integer,allocatable :: matches(:)
+    integer :: nm,k6
+#ifdef half_precision
+    type(my_real16) :: code
+    character(16),allocatable :: fields(:)
+    integer,allocatable :: bits(:)
+    logical,allocatable :: filled(:)
+    integer :: ix,jj
+#endif
     integer :: cntbf
     integer(8) :: total_num=0
 #if defined(single_precision) || defined(half_precision)
@@ -669,7 +678,15 @@ contains
     emax = lab%GetEmax()
     e2max = lab%GetE2max()
     e3max = lab%GetE3max()
+    allocate(matches(sps%norbs))
+#ifdef half_precision
+    ! Cache the exact formatted FP32 input including the sign of zero.
+    allocate(fields(-32768:32767),bits(-32768:32767),filled(-32768:32767))
+    bits=0
+    filled=.false.
+#else
     allocate(v_buffer(buffer_length))
+#endif
     total_num = 0; cntbf = 0
     do i1 = 1, sps%norbs
       n1 = sps%orb(i1)%n
@@ -689,6 +706,12 @@ contains
           if(sps%orb(i1)%e + sps%orb(i2)%e + sps%orb(i3)%e > e3max) cycle
           p123 = (-1) ** (l1+l2+l3)
 
+          nm=0
+          do i6=1,sps%norbs
+            if(sps%orb(i6)%j/=j3.or.sps%orb(i6)%l/=l3)cycle
+            nm=nm+1
+            matches(nm)=i6
+          end do
           do i4 = 1, i1
             n4 = sps%orb(i4)%n
             l4 = sps%orb(i4)%l
@@ -697,7 +720,10 @@ contains
               n5 = sps%orb(i5)%n
               l5 = sps%orb(i5)%l
               j5 = sps%orb(i5)%j
-              do i6 = 1, sps%norbs
+              if(mod(l1+l2+l4+l5,2)/=0)cycle
+              if(sps%orb(i4)%e+sps%orb(i5)%e+l3>e3max)cycle
+              do k6=1,nm
+                i6=matches(k6)
                 n6 = sps%orb(i6)%n
                 l6 = sps%orb(i6)%l
                 j6 = sps%orb(i6)%j
@@ -718,6 +744,21 @@ contains
                         total_num = total_num + 1
                         cntbf = cntbf + 1
                         v123 = this%GetThBMENO2B(i1,i2,i3,t12,i4,i5,i6,t45,J,T123)
+#ifdef half_precision
+                        code=v123
+                        ix=code%i16
+                        if(.not.filled(ix).or.bits(ix)/=transfer(v123,0))then
+                          write(fields(ix),'(f16.8)')v123
+                          bits(ix)=transfer(v123,0)
+                          filled(ix)=.true.
+                        end if
+                        jj=16*cntbf
+                        buffer(jj-15:jj)=fields(ix)
+                        if(cntbf==10)then
+                          err=gzip_writeline(fp,buffer(:160),160)
+                          cntbf=0
+                        end if
+#else
                         v_buffer(cntbf) = v123
                         if(cntbf == buffer_length) then
                           do cnt = 1, cntbf/10
@@ -726,6 +767,7 @@ contains
                           end do
                           cntbf = 0
                         end if
+#endif
                       end do
                     end do
                   end do
@@ -742,7 +784,10 @@ contains
       end do
     end do
 
-    if(cntbf > 1) then
+#ifdef half_precision
+    if(cntbf>0)err=gzip_writeline(fp,buffer(:16*cntbf),16*cntbf)
+#else
+    if(cntbf > 0) then
       do cnt = 1, cntbf/10
         write(buffer,'(10f16.8)') v_buffer(10*(cnt-1)+1:10*cnt)
         err = gzip_writeline(fp, trim(buffer), len_trim(buffer))
@@ -756,8 +801,9 @@ contains
         err = gzip_writeline(fp, trim(buffer), len_trim(buffer))
       end if
     end if
-    write(*,'(a,i13)') 'Number of three-body matrix elements is ', total_num
     deallocate(v_buffer)
+#endif
+    write(*,'(a,i13)') 'Number of three-body matrix elements is ', total_num
     err = gzip_close(fp)
   end subroutine write_three_body_NO2B_iso_gzip_me3j
 
@@ -892,6 +938,8 @@ contains
     integer :: i6, n6, l6, j6
     integer :: p123, p456, t123
     integer :: J, t12, t45
+    integer, allocatable :: matches(:)
+    integer :: nm,k6
     integer :: cntbf
     integer(8) :: total_num=0
 #if defined(single_precision)
@@ -912,7 +960,7 @@ contains
     emax = lab%GetEmax()
     e2max = lab%GetE2max()
     e3max = lab%GetE3max()
-    allocate(v_buffer(buffer_length))
+    allocate(v_buffer(buffer_length),matches(sps%norbs))
     total_num = 0; cntbf = 0
 
     do i1 = 1, sps%norbs
@@ -933,6 +981,12 @@ contains
           if(sps%orb(i1)%e + sps%orb(i2)%e + sps%orb(i3)%e > e3max) cycle
           p123 = (-1) ** (l1+l2+l3)
 
+          nm=0
+          do i6=1,sps%norbs
+            if(sps%orb(i6)%j/=j3.or.sps%orb(i6)%l/=l3)cycle
+            nm=nm+1
+            matches(nm)=i6
+          end do
           do i4 = 1, i1
             n4 = sps%orb(i4)%n
             l4 = sps%orb(i4)%l
@@ -941,7 +995,10 @@ contains
               n5 = sps%orb(i5)%n
               l5 = sps%orb(i5)%l
               j5 = sps%orb(i5)%j
-              do i6 = 1, sps%norbs
+              if(mod(l1+l2+l4+l5,2)/=0)cycle
+              if(sps%orb(i4)%e+sps%orb(i5)%e+l3>e3max)cycle
+              do k6=1,nm
+                i6=matches(k6)
                 n6 = sps%orb(i6)%n
                 l6 = sps%orb(i6)%l
                 j6 = sps%orb(i6)%j
@@ -1118,7 +1175,7 @@ contains
                               read(runit,*) v( n )
                             end do
                           else
-                            do n = 1, int((nelms - total_num)/10,kind(n))
+                            do n = 1, int(nelms - total_num,kind(n))
                               read(runit,*) v( n )
                             end do
                           end if
@@ -1263,7 +1320,7 @@ contains
                             if(n > 0) then
                               buffer = ""
                               err = gzip_readline(fp, buffer, len(buffer))
-                              read(buffer,*) v( nelms-n+1 : nelms )
+                              read(buffer,*) v( nelms-total_num-n+1 : nelms-total_num )
                             end if
                           end if
                         end if
@@ -1396,12 +1453,7 @@ contains
                               read(runit,*) v( (n-1)*10+1 : n*10 )
                             end do
                           else
-                            do n = 1, int((nelms - total_num)/10,kind(n))
-                              read(runit,*) v( (n-1)*10+1 : n*10 )
-                              if(nelms-total_num-10*n - ((nelms-total_num-10*n)/10)*10 > 0) then
-                                read(runit,*) v(((nelms-total_num-10*n)/10)*10+1 : nelms)
-                              end if
-                            end do
+                            read(runit,*) v(1:nelms-total_num)
                           end if
                         end if
                         total_num = total_num + 1

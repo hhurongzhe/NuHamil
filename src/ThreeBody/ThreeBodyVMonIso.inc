@@ -122,7 +122,7 @@ contains
     ch1 = this%ms%one%GetIndex(o1%j, (-1)**o1%l)
     ch2 = this%ms%one%GetIndex(o2%j, (-1)**o2%l)
     ch3 = this%ms%one%GetIndex(o3%j, (-1)**o3%l)
-    if(ch1 * ch2 * ch3 == 0) return
+    if(ch1 == 0 .or. ch2 == 0 .or. ch3 == 0) return
     ch = this%ms%TMon2Ch(T,ch1,ch2,ch3)
     if(ch == 0) return
     chan => this%ms%GetChannel(ch)
@@ -135,7 +135,7 @@ contains
       ket = chan%TNs2Index(t45,o4%n,o5%n,o6%n)
       ph =  chan%TNs2Phase(t12,o1%n,o2%n,o3%n) * chan%TNs2Phase(t45,o4%n,o5%n,o6%n)
     end if
-    if(bra * ket == 0) return
+    if(bra == 0 .or. ket == 0) return
     r = this%MatCh(ch)%v( idx1d(bra,ket) ) * real(ph,kind=kind(r))
   end function GetThBMEMonopole
 
@@ -363,7 +363,8 @@ contains
     integer :: i6, n6, l6, j6
     integer :: p123, p456, t123
     integer :: t12, t45
-    integer :: cntbf, total_num=0
+    integer :: cntbf
+    integer(8) :: total_num
     character(256) :: header
 
     open(wunit, file=f%val, status='replace', action='write')
@@ -469,7 +470,8 @@ contains
     integer :: i6, n6, l6, j6
     integer :: p123, p456, t123
     integer :: t12, t45, nrest, cnt
-    integer :: numbf = 10000000, cntbf, total_num=0
+    integer :: numbf = 10000000, cntbf
+    integer(8) :: total_num
     integer :: wunit=25
 #if defined(single_precision) || defined(half_precision)
     real(4), allocatable :: v_buffer(:)
@@ -578,14 +580,14 @@ contains
       end do
     end do
 
-    if(cntbf > 1) then
+    if(cntbf > 0) then
       do cnt = 1, cntbf/10
         write(buffer,'(10f16.8)') v_buffer(10*(cnt-1)+1:10*cnt)
         err = gzip_writeline(fp, trim(buffer), len_trim(buffer))
       end do
 
       nrest = cntbf - 10 * (cntbf/10)
-      if(nrest > 1) then
+      if(nrest > 0) then
         cfmt = '(xf16.8)'
         write(cfmt(2:2),'(i1)') nrest
         write(buffer,cfmt) v_buffer((cntbf/10)*10+1:cntbf)
@@ -612,7 +614,8 @@ contains
     integer :: i6, n6, l6, j6
     integer :: p123, p456, t123
     integer :: t12, t45
-    integer :: numbf = 10000000, cntbf, total_num=0
+    integer :: numbf = 10000000, cntbf
+    integer(8) :: total_num
 #if defined(single_precision) || defined(half_precision)
     real(4), allocatable :: v_buffer(:)
     real(4) :: v123
@@ -713,7 +716,7 @@ contains
       end do
     end do
 
-    if(cntbf > 1) then
+    if(cntbf > 0) then
       write(wunit,'(10f16.8)') v_buffer(:cntbf)
     end if
     write(*,'(a,i13)') 'Number of three-body matrix elements is ', total_num

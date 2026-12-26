@@ -515,15 +515,15 @@ contains
           do Lt_ket = max(abs(Jket-spin_ket), abs(lcm_ket-lrel_ket)), min(Jket+spin_ket, lcm_ket+lrel_ket)
             ls_ltot_bra = opls%ms%jpz(ls_chan_bra)%Lcm_lrel_Ltot_spin2idx(lcm_bra,lrel_bra,Lt_bra,spin_bra)
             ls_ltot_ket = opls%ms%jpz(ls_chan_ket)%Lcm_lrel_Ltot_spin2idx(lcm_ket,lrel_ket,Lt_ket,spin_ket)
-            if(ls_ltot_bra * ls_ltot_ket==0) cycle
+            if(ls_ltot_bra == 0 .or. ls_ltot_ket == 0) cycle
             ls_idx_bra = opls%ms%jpz(ls_chan_bra)%Lcm_lrel_Ltot_spin(ls_ltot_bra)%Ncm_nrel2idx(ncm_bra,nrel_bra)
             ls_idx_ket = opls%ms%jpz(ls_chan_ket)%Lcm_lrel_Ltot_spin(ls_ltot_ket)%Ncm_nrel2idx(ncm_ket,nrel_ket)
-            if(ls_idx_bra * ls_idx_ket==0) cycle
+            if(ls_idx_bra == 0 .or. ls_idx_ket == 0) cycle
 
             me = me + (-1.d0)**(lcm_bra+lrel_bra+spin_bra+Jbra+ lcm_ket+lrel_ket+spin_ket+Jket) * &
                 & sjs(2*lcm_bra, 2*lrel_bra, 2*Lt_bra, 2*spin_bra, 2*Jbra, 2*jrel_bra) * &
                 & sjs(2*lcm_ket, 2*lrel_ket, 2*Lt_ket, 2*spin_ket, 2*Jket, 2*jrel_ket) * &
-                & sqrt(dble((2*Lt_bra+1)*(2*jrel_bra+1)*(2*Lt_ket+1)*(2*jrel_ket+1))) * &
+                & sqrt(dble(2*Lt_bra+1)*dble(2*jrel_bra+1)*dble(2*Lt_ket+1)*dble(2*jrel_ket+1)) * &
                 & opls%OpCh(ls_chan_bra,ls_chan_ket)%MatCh(ls_ltot_bra,ls_ltot_ket)%m(ls_idx_bra,ls_idx_ket)
 
           end do
@@ -709,7 +709,7 @@ contains
           do nrel_bra = 0, maxval(bra_ho%Nrel)
             ibra_ho = bra_ho%Ncm_nrel2idx(Ncm_bra,Nrel_bra)
             iket_ho = ket_ho%Ncm_nrel2idx(Ncm_ket,Nrel_ket)
-            if(ibra_ho * iket_ho < 1) cycle
+            if(ibra_ho < 1 .or. iket_ho < 1) cycle
             mat_ho%m(ibra_ho,iket_ho) = Mat(nrel_bra,ncm_bra,nrel_ket)
           end do
         end do
@@ -984,7 +984,7 @@ contains
       end do
     end do
     fact = (2.d0*pi)**3 * (-1.d0)**(lcm_bra+lrel_bra) * &
-        & sqrt(dble((2*alpha+1)*(2*beta+1)*(2*Lt_bra+1)*(2*Lt_ket+1)*(2*kappa+1)))
+        & sqrt(dble(2*alpha+1)*dble(2*beta+1)*dble(2*Lt_bra+1)*dble(2*Lt_ket+1)*dble(2*kappa+1))
     mat(:,:) = mat(:,:) * fact
     pwd%time_pwd = pwd%time_pwd + omp_get_wtime() - time
   end function PWD_orbital_mat

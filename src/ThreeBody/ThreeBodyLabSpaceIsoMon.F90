@@ -192,7 +192,7 @@ contains
     ch1 = this%one%GetIndex(j1,p1)
     ch2 = this%one%GetIndex(j2,p2)
     ch3 = this%one%GetIndex(j3,p3)
-    if(ch1 * ch2 * ch3 == 0) return
+    if(ch1 == 0 .or. ch2 == 0 .or. ch3 == 0) return
     idx = this%TMon2Ch(t,ch1,ch2,ch3)
   end function GetIndex
 

@@ -437,7 +437,7 @@ contains
             tbc_j => this%rel_sp_ket%GetChannel(ich_j)
             bra_j = tbc_j%GetIndex(nbra,lbra,sbra)
             ket_j = tbc_j%GetIndex(nket,lket,sket)
-            if(bra_j * ket_j == 0) cycle
+            if(bra_j == 0 .or. ket_j == 0) cycle
             me = me + dble( 2*j+1 ) * &
                 & sjs(2*lbra, 2*sbra, 2*j, 2*sket, 2*lket, 2*rank) * &
                 & (-1.d0)**j * this%MatCh(ich_j,ich_j)%m(bra_j,ket_j)
@@ -474,11 +474,11 @@ contains
         pk = rel_ch_ket%GetParity()
         zk = rel_ch_ket%GetZ()
         ichk_U = Uket%rel_sp_ket%GetIndex(jk,pk,zk)
-        if(ichb_U * ichk_U==0) cycle
+        if(ichb_U == 0 .or. ichk_U == 0) cycle
         if(this%MatCh(ichb, ichk)%is_Zero) cycle
         nbra = Ubra%MatCh(ichb_U,ichb_U)%rel_ch_ket%GetNumberStates()
         nket = Uket%MatCh(ichk_U,ichk_U)%rel_ch_ket%GetNumberStates()
-        if(nbra*nket==0) cycle
+        if(nbra == 0 .or. nket == 0) cycle
         call tmp%ini(nbra,nket)
         !$omp parallel
         !$omp do private(bra, ho_bra, ket, ho_ket)
@@ -688,7 +688,7 @@ contains
         if(op%MatCh(chbra,chket)%is_zero) cycle
         chbra_old = old_bra%GetIndex(jbra,pbra,zbra)
         chket_old = old_ket%GetIndex(jket,pket,zket)
-        if(chbra_old * chket_old == 0) cycle
+        if(chbra_old == 0 .or. chket_old == 0) cycle
         ch_bra_old => old_bra%GetChannel(chbra_old)
         ch_ket_old => old_ket%GetChannel(chket_old)
 
@@ -929,11 +929,11 @@ contains
     if(2*ket(1)+ket(2) > rel_ket%GetNmax()) return
     chbra = rel_bra%GetIndex(bra(4), (-1) ** bra(2), bra(5))
     chket = rel_ket%GetIndex(ket(4), (-1) ** ket(2), ket(5))
-    if(chbra*chket == 0) return
+    if(chbra == 0 .or. chket == 0) return
     if(this%MatCh(chbra,chket)%is_zero) return
     ibra = rel_bra%jpz(chbra)%GetIndex(bra(1), bra(2), bra(3))
     iket = rel_ket%jpz(chket)%GetIndex(ket(1), ket(2), ket(3))
-    if(ibra*iket == 0) return
+    if(ibra == 0 .or. iket == 0) return
     r = this%MatCh(chbra,chket)%m(ibra,iket)
   end function GetTwoBodyRelOpME
 
@@ -959,11 +959,11 @@ contains
     if(2*ket(1)+ket(2) > rel_ket%GetNmax()) return
     chbra = rel_bra%GetIndex(bra(4), (-1) ** bra(2), bra(5))
     chket = rel_ket%GetIndex(ket(4), (-1) ** ket(2), ket(5))
-    if(chbra*chket == 0) return
+    if(chbra == 0 .or. chket == 0) return
     if(this%MatCh(chbra,chket)%is_zero) return
     ibra = rel_bra%jpz(chbra)%GetIndex(bra(1), bra(2), bra(3))
     iket = rel_ket%jpz(chket)%GetIndex(ket(1), ket(2), ket(3))
-    if(ibra*iket == 0) return
+    if(ibra == 0 .or. iket == 0) return
     this%MatCh(chbra,chket)%m(ibra,iket) = me
   end subroutine SetTwoBodyRelOpME
 

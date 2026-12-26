@@ -393,7 +393,8 @@ contains
           end do
         end do
       end do
-      r = r * sqrt(dble((ja+1)*(jb+1)*(jc+1)*(2*jab+1)*(2*s12+1)*(2*j12+1)*(j3+1)*(jrel+1))) * &
+      r = r * sqrt(dble(ja+1)*dble(jb+1)*dble(jc+1)*dble(2*jab+1) * &
+          & dble(2*s12+1)*dble(2*j12+1)*dble(j3+1)*dble(jrel+1)) * &
           & (-1.d0)**(s12+l12+1+j12+lc+l3+(jc+J)/2)
     end function func_tcoef
   end subroutine set_tcoef
@@ -432,7 +433,7 @@ contains
                 n_jac_as_nmax = n_jac_as_nmax + ChJac%cfp(NmaxJac)%GetNumberAStates()
                 n_jac_nas_nmax= n_jac_nas_nmax+ ChJac%cfp(NmaxJac)%GetNumberNAStates()
               end do
-              if(n_jac_as_nmax * n_jac_nas_nmax == 0) cycle
+              if(n_jac_as_nmax == 0 .or. n_jac_nas_nmax == 0) cycle
               NChan = NChan + 1
               J12max = max(j12, J12max)
               Jmax = max(J, Jmax)
@@ -476,7 +477,7 @@ contains
                 n_jac_as_nmax = n_jac_as_nmax + ChJac%cfp(NmaxJac)%GetNumberAStates()
                 n_jac_nas_nmax= n_jac_nas_nmax+ ChJac%cfp(NmaxJac)%GetNumberNAStates()
               end do
-              if(n_jac_as_nmax * n_jac_nas_nmax == 0) cycle
+              if(n_jac_as_nmax == 0 .or. n_jac_nas_nmax == 0) cycle
               NChan = NChan + 1
               this%JacNLJJ2Index(ichJac, Ncm, Lcm, J12, J) = NChan
               this%Indices(:,Nchan) = [ichJac,Ncm,Lcm,J12,J]
@@ -513,7 +514,7 @@ contains
         n_phys = n_phys + jac%jpt(ch)%cfp(N)%GetNumberNAStates()
         n_orth = n_orth + jac%jpt(ch)%cfp(N)%GetNumberAStates()
       end do
-      if(n_phys * n_orth == 0) cycle
+      if(n_phys == 0 .or. n_orth == 0) cycle
       allocate(jpt(ch)%cfp(n_phys, n_orth))
       cfp = jac%jpt(ch)%GetCFPMat()
       do i = 1, n_orth

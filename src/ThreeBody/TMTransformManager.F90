@@ -171,7 +171,7 @@ contains
     type(sys) :: s
     real(8) :: time
 #ifdef MPI
-    integer :: ch, nelms
+    integer :: ch
 #endif
     if(params%renorm%val == "bare") return
     opname = this%GetOpName()
@@ -202,9 +202,8 @@ contains
     call mpi_bcast(slranks(1), this%ms%GetNumberChannels(), mpi_integer, 0, mpi_comm_world, ierr)
     call mpi_barrier(mpi_comm_world, ierr)
     do ch = 1, this%ms%GetNumberChannels()
-      nelms = this%ms%jpt(ch)%GetNumberAStates()**2
-      if(nelms < 1) cycle
-      call mpi_bcast(this%MatCh(ch,ch)%m(1,1), nelms, mpi_real8, slranks(ch), mpi_comm_world, ierr)
+      if(this%ms%jpt(ch)%GetNumberAStates() < 1) cycle
+      call bcast_r8(this%MatCh(ch,ch)%m, size(this%MatCh(ch,ch)%m,kind=8), slranks(ch))
     end do
     call mpi_barrier(mpi_comm_world, ierr)
 #endif
@@ -291,16 +290,7 @@ contains
       op2_sub = op2
       input = params
       call op2_sub%evolve(input, chjac%GetNmax(), chjac%GetNmax())
-      fut = ut%GetFileName(chjac,params%hw_target,s%str("UT"),params%genuine_3bf, params%regulator, &
-          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-          & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-          & params%path_to_tmp_dir)
-      if(params%hw_conversion) then
-        fut = ut%GetFileName(chjac,params%hw,s%str("UT"),params%genuine_3bf, params%regulator, &
-            & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-            & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-            & params%path_to_tmp_dir)
-      end if
+      fut = ut%GetFileName(chjac,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
       ex = s%isfile(fut, s%str('In set_three_body_jac_operator_isospin'))
       open(iut, file=fut%val, form='unformatted', access='stream')
       select case(opname%val)
@@ -374,7 +364,7 @@ contains
     integer, allocatable :: slranks(:)
     real(8) :: time
 #ifdef MPI
-    integer :: ch, nelms
+    integer :: ch
 #endif
     call parent_child_procedure(set_nnn_component_ch, this%ms%GetNumberChannels(), slranks, time)
     if(nprocs>1) call timer%add(sy%str('MPI parent-child, nnn_force_component'), time)
@@ -383,9 +373,8 @@ contains
     call mpi_bcast(slranks(1), this%ms%GetNumberChannels(), mpi_integer, 0, mpi_comm_world, ierr)
     call mpi_barrier(mpi_comm_world, ierr)
     do ch = 1, this%ms%GetNumberChannels()
-      nelms = this%ms%jpt(ch)%GetNumberAStates()**2
-      if(nelms < 1) cycle
-      call mpi_bcast(this%MatCh(ch,ch)%m(1,1), nelms, mpi_real8, slranks(ch), mpi_comm_world, ierr)
+      if(this%ms%jpt(ch)%GetNumberAStates() < 1) cycle
+      call bcast_r8(this%MatCh(ch,ch)%m, size(this%MatCh(ch,ch)%m,kind=8), slranks(ch))
     end do
     call mpi_barrier(mpi_comm_world, ierr)
 #endif
@@ -487,16 +476,7 @@ contains
       case default
       end select
       ! bare operator -> effective operator
-      fut = ut%GetFileName(chjac,params%hw_target,s%str("UT"),params%genuine_3bf, params%regulator, &
-          & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-          & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-          & params%path_to_tmp_dir)
-      if(params%hw_conversion) then
-        fut = ut%GetFileName(chjac,params%hw,s%str("UT"),params%genuine_3bf, params%regulator, &
-            & params%regulatorpower, params%renorm, params%lambda_3nf_local, params%lambda_3nf_nonlocal, &
-            & params%lambda, params%c1, params%c3, params%c4, params%cd, params%ce, params%J3max_initial_3nf, &
-            & params%path_to_tmp_dir)
-      end if
+      fut = ut%GetFileName(chjac,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
       ex = s%isfile(fut, s%str('In set_three_body_jac_operator_isospin'))
       open(iut, file=fut%val, form='unformatted', access='stream')
       call UT%init(chjac, chjac, s%str('UT'))

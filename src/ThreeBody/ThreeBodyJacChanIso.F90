@@ -33,7 +33,8 @@ module ThreeBodyJacChanIso
   private :: InitNmaxChannelIso3
   private :: set_jacobi_nas
   private :: get_dim_as
-  private :: set_cfp
+  private :: set_cfp, require_no_orphan_ops
+  public :: canonicalize_cfp
   private :: anti_op_isospin_wrap
   private :: anti_op_isospin
   private :: GetFileNameThreeBodyJacIsoChan
@@ -355,7 +356,7 @@ contains
     end do
     deallocate(this%cfp)
     call this%Jacobi2Index%fin()
-    if(this%GetNumberNAStates() * this%GetNumberAStates() == 0) return
+    if(this%GetNumberNAStates() == 0 .or. this%GetNumberAStates() == 0) return
     deallocate(this%N_nas)
     deallocate(this%alpha_nas)
     deallocate(this%N_as)
@@ -368,6 +369,29 @@ contains
     this%t = -1
     this%Nmax = -1
   end subroutine FinThreeBodyJacIsoChan
+
+  subroutine require_no_orphan_ops(path, j, p, t, nmax)
+    use iso_c_binding, only: c_char, c_int, c_null_char
+    type(str), intent(in) :: path
+    integer, intent(in) :: j,p,t,nmax
+    character(96) :: channel
+    interface
+      integer(c_int) function has_op(dir, tag) bind(C,name='nuhamil_has_jacobi_op')
+        import c_int, c_char
+        character(kind=c_char), intent(in) :: dir(*),tag(*)
+      end function
+    end interface
+    write(channel,'("_j",i0,"p",a,"t",i0,"_Nmax",i0,"_")') j,merge('+','-',p==1),t,nmax
+    select case (has_op(trim(path%val)//'/ops'//c_null_char,trim(channel)//c_null_char))
+    case (0)
+      return
+    case (1)
+      write(*,'(4a)') 'Missing CFP for ',trim(channel),' in ',trim(path%val)
+      error stop 'Restore the original CFP or regenerate the channel in a fresh directory'
+    case default
+      error stop 'Unable to inspect the Jacobi operator directory'
+    end select
+  end subroutine require_no_orphan_ops
 
   subroutine InitThreeBodyJacIsoChan(this, hw, j, p, t, Nmax, path_to_dir)
     use ClassSys, only: sys, str
@@ -397,6 +421,7 @@ contains
       close(runit)
       return
     end if
+    call require_no_orphan_ops(path_to_dir,j,p,t,Nmax)
     call sixjs%init(1,1,.true., 1,1,.true., 1,1,.true.)
     call ninejs%init(1,1,.true., 1,2*Nmax+1,.true., 1,3,.true., this%j,this%j,.true.) ! avoid overflow
 
@@ -431,7 +456,7 @@ contains
       this%n_states_as = this%n_states_as  + this%cfp(N)%n_states_as
     end do
 
-    if(this%n_states_nas * this%n_states_as == 0) return
+    if(this%n_states_nas == 0 .or. this%n_states_as == 0) return
     allocate(this%N_nas(    this%n_states_nas))
     allocate(this%alpha_nas(this%n_states_nas))
     allocate(this%N_as(this%n_states_as))
@@ -463,7 +488,7 @@ contains
   subroutine FinNmaxChannelIso3(this)
     class(NmaxChannelIso3), intent(inout) :: this
     call this%fin()
-    if(this%n_states_nas * this%n_states_as == 0) return
+    if(this%n_states_nas == 0 .or. this%n_states_as == 0) return
     deallocate(this%NAS)
     deallocate(this%NASIndex)
     deallocate(this%ASIndex)
@@ -523,6 +548,7 @@ contains
   end subroutine set_jacobi_nas
 
   function get_dim_as(this, j, t) result(n_states)
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     class(NmaxChannelIso3), intent(inout), target :: this
     integer, intent(in) :: j, t
     integer :: n_states
@@ -535,6 +561,7 @@ contains
       nas => this%NAS(n_nas)
       diag(n_nas) = anti_op_isospin_wrap(nas, nas, j, t)
     end do
+    if(.not.ieee_is_finite(sum(diag))) error stop 'Non-finite antisymmetrizer trace'
     n_states = int(sum(diag) + 1.d-2)
     if(abs(sum(diag) - dble(n_states)) > 1.d-4) then
       write(*,*) "error in trace of A operator: tr(A) = ", sum(diag)
@@ -544,6 +571,7 @@ contains
   end function get_dim_as
 
   subroutine set_cfp(this, j, t)
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     use MyLibrary, only: triag
     use LinAlgLib
     class(NmaxChannelIso3), intent(inout), target :: this
@@ -573,8 +601,10 @@ contains
     k = 0
     i = 0
     do ii = 1, this%n_states_nas
+      if(.not.ieee_is_finite(sol%eig%v(ii))) error stop 'Non-finite antisymmetrizer eigenvalue'
       if(abs(1.d0 - sol%eig%v(ii)) < 1.d-2) then
         k = k + 1
+        if(k > this%n_states_as) error stop 'CFP rank exceeds trace of antisymmetrizer'
         this%m(k,:) = sol%vec%m(:,ii)
       else
         if(abs(sol%eig%v(ii)) > 1.d-2) then
@@ -582,13 +612,59 @@ contains
         end if
       end if
     end do
-    if( i /= 0 ) then
-      write(*,'(a)') 'Warning: SetThreeBodyIsospinJacNmax'
-      call sol%eig%prt()
-    end if
+    if(i /= 0 .or. k /= this%n_states_as) error stop 'Invalid antisymmetrizer spectrum or rank'
     call sol%fin()
     call A%fin()
+    call canonicalize_cfp(this%m)
   end subroutine set_cfp
+
+  subroutine canonicalize_cfp(c)
+    ! Rows of C span the eigenvalue-one space. Column p gives the coordinates
+    ! of the projected NAS axis p. Pivot by residual norm, breaking near ties
+    ! by NAS order. Under C -> U C, Q -> U Q, so Q^T C is basis independent.
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    real(8), contiguous, intent(inout) :: c(:,:)
+    real(8), allocatable :: q(:,:), raw(:,:), weight(:), row(:), coeff(:)
+    real(8), parameter :: tie = 1.d-10
+    real(8) :: best, length
+    integer :: r,n,k,p,pass
+    r=size(c,1)
+    n=size(c,2)
+    if(r==0) return
+    if(r>n) error stop 'Invalid CFP dimensions'
+    allocate(q(r,r),raw(r,n),weight(n),row(n),coeff(r))
+    raw=c
+    do p=1,n
+      weight(p)=dot_product(raw(:,p),raw(:,p))
+    end do
+    if(.not.all(ieee_is_finite(weight))) error stop 'Non-finite CFP'
+    do k=1,r
+      best=maxval(weight)
+      if(.not.ieee_is_finite(best).or.best<=tie) error stop 'CFP rank lost during pivoting'
+      do p=1,n
+        if(weight(p)>=best-tie) exit
+      end do
+      q(:,k)=raw(:,p)
+      ! Reorthogonalize the chosen column twice in the small AS space.
+      if(k>1) then
+        do pass=1,2
+          call dgemv('T',r,k-1,1.d0,q,r,q(:,k),1,0.d0,coeff,1)
+          call dgemv('N',r,k-1,-1.d0,q,r,coeff,1,1.d0,q(:,k),1)
+        end do
+      end if
+      length=sqrt(dot_product(q(:,k),q(:,k)))
+      if(.not.ieee_is_finite(length).or.length**2<=tie) error stop 'Singular CFP pivot'
+      q(:,k)=q(:,k)/length
+      call dgemv('T',r,n,1.d0,raw,r,q(:,k),1,0.d0,row,1)
+      if(row(p)<0.d0) then
+        q(:,k)=-q(:,k)
+        row=-row
+      end if
+      c(k,:)=row
+      weight=weight-row**2
+      weight(p)=-1.d0
+    end do
+  end subroutine canonicalize_cfp
 
   real(8) function anti_op_isospin_wrap(bra, ket, j, t) result(anti)
     type(NonAntisymmetrizedIsoQNs3), intent(in) :: bra, ket
@@ -866,7 +942,7 @@ contains
     integer :: idx12, idx3, idx_nls, idx_st, idx_jj
     idx12 = this%nl(n12,l12)
     idx3  = this%nl(n3 ,l3 )
-    if(idx12 * idx3 == 0) then
+    if(idx12 == 0 .or. idx3 == 0) then
       write(*,"(a,4i4)") "Error in SetIndexJacobiChannelIsospin, n12, l12, n3, l3:", n12, l12, n3, l3
       return
     end if

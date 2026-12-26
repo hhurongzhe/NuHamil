@@ -628,7 +628,8 @@ contains
     integer, intent(inout) :: n_states
     logical, intent(in) :: set_mode
     type(SingleParticleOrbitIsospin), pointer :: o1, o2, o3
-    integer :: i1, i2, i3, t12
+    integer :: i1, i2, i3, t12, k, nm
+    integer :: matches(sps%norbs)
 
     this%j = j
     this%p = p
@@ -644,6 +645,13 @@ contains
       allocate( this%IndexABCT(4, this%GetNumberStates() ) )
     end if
 
+    nm=0
+    do i3=1,sps%norbs
+      o3=>sps%GetOrbit(i3)
+      if(j3/=o3%j.or.p3/=(-1)**o3%l) cycle
+      nm=nm+1
+      matches(nm)=i3
+    end do
     n_states = 0
     do i1 = 1, sps%norbs
       o1 => sps%GetOrbit(i1)
@@ -652,10 +660,9 @@ contains
         if(triag(o1%j,o2%j,2*j12)) cycle
         if((-1)**(o1%l+o2%l) /= p12) cycle
         if(o1%e + o2%e > e2max) cycle
-        do i3 = 1, sps%norbs
+        do k=1,nm
+          i3=matches(k)
           o3 => sps%GetOrbit(i3)
-          if(j3 /= o3%j) cycle
-          if(p3 /= (-1)**o3%l) cycle
           if(o1%e + o3%e > e2max) cycle
           if(o2%e + o3%e > e2max) cycle
           if(o1%e + o2%e + o3%e > e3max) cycle
@@ -704,7 +711,7 @@ contains
     integer, allocatable :: jlist(:), plist(:), tlist(:)
     real(8) :: time
     type(ThreeBodyLabIsoChanNO2B) :: temp
-    integer, allocatable :: ndim_array(:)
+    integer, allocatable :: ndim_array(:),dims(:,:),source_ch(:,:)
     type(sys) :: s
 
     time = omp_get_wtime()
@@ -734,6 +741,10 @@ contains
 
     this%NJPT = (2*e3max+3) * 4
     this%NNO2B = this%two%NChan * this%one%NChan
+    ! At fixed T, J12, P12, j3, p3 the ABCT list is independent of total J.
+    allocate(dims(this%NNO2B,3),source_ch(this%NNO2B,3))
+    dims=-1
+    source_ch=0
     allocate(this%JPTNO2B2Ch(this%NJPT, this%NNO2B))
     allocate(this%JPT2Ch(2 * e3max + 3, -1:1, 1:3))
     allocate(this%NO2B2Ch(this%two%NChan, this%one%NChan ))
@@ -759,7 +770,11 @@ contains
 
           if(triag(2*j12, j3, jtot)) cycle
           if(p12 * p3 /= ptot) cycle
-          call temp%init(sps, jtot, ptot, ttot, j12, p12, j3, p3, e2max, e3max, n_states, .false.)
+          if(dims(ich_NO2B,ttot)<0)then
+            call temp%init(sps, jtot, ptot, ttot, j12, p12, j3, p3, e2max, e3max, n_states, .false.)
+            dims(ich_NO2B,ttot)=n_states
+          end if
+          n_states=dims(ich_NO2B,ttot)
           if(n_states == 0) cycle
           ich = ich + 1
           this%JPTNO2B2Ch(ich_JPT,ich_NO2B) = ich
@@ -789,10 +804,18 @@ contains
 
           if(triag(2*j12, j3, jtot)) cycle
           if(p12 * p3 /= ptot) cycle
-          call temp%init(sps, jtot, ptot, ttot, j12, p12, j3, p3, e2max, e3max, n_states, .false.)
+          n_states=dims(ich_NO2B,ttot)
           if(n_states == 0) cycle
           ich = ich + 1
-          call this%Chan(ich)%init(sps, jtot, ptot, ttot, j12, p12, j3, p3, e2max, e3max, n_states, .true.)
+          idx=source_ch(ich_NO2B,ttot)
+          if(idx==0)then
+            call this%Chan(ich)%init(sps, jtot, ptot, ttot, j12, p12, j3, p3, e2max, e3max, n_states, .true.)
+            source_ch(ich_NO2B,ttot)=ich
+          else
+            this%Chan(ich)=this%Chan(idx)
+            this%Chan(ich)%j=jtot
+            this%Chan(ich)%p=ptot
+          end if
         end do
       end do
     end do

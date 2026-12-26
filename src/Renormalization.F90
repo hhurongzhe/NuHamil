@@ -9,6 +9,7 @@ module Renormalization
   public :: SRGSolver
 
   private :: Inils, finls, LeeSuzuki
+  private :: diagonalize_srg
   private :: inisrg, finsrg, SRGHFlow, SRGHUFlow, SRGOmegaFlow
 
   type :: LeeSuzukiSolver
@@ -60,17 +61,53 @@ contains
     call this%H%fin()
   end subroutine finsrg
 
-  subroutine SRGFlow(this, Hin, Gen, alpha, rhs_zero_index, alpha_start, h_reference)
+  ! Full, real eigensystem for three-body Hflow. This file uses default
+  ! integer(8) for DVODE, but the linked LAPACK uses LP64 integers.
+  subroutine diagonalize_srg(a, eig)
+    type(DMat), intent(in) :: a
+    type(EigenSolSymD), intent(inout) :: eig
+    real(8), allocatable :: work(:)
+    integer(4), allocatable :: iwork(:)
+    real(8) :: query(1)
+    integer(4) :: iq(1), n, info, lw, li, j
+
+    n = size(a%m,1,kind=4)
+    ! Avoid overflowing LAPACK's 32-bit workspace size.
+    if (2_8*n*n + 6_8*n + 1_8 <= huge(1_4) .and. n > 0) then
+      eig%vec%m = a%m
+      call dsyevd('V','U',n,eig%vec%m,n,eig%eig%v,query,-1_4,iq,-1_4,info)
+      if (info == 0) then
+        lw = int(query(1),4)
+        li = iq(1)
+        allocate(work(lw),iwork(li),stat=info)
+        if (info == 0) then
+          call dsyevd('V','U',n,eig%vec%m,n,eig%eig%v,work,lw,iwork,li,info)
+          if (info == 0) then
+            do j = 1,n
+              if (eig%vec%m(1,j) < 0.d0) eig%vec%m(:,j) = -eig%vec%m(:,j)
+            end do
+            return
+          end if
+        end if
+      end if
+      if (allocated(work)) deallocate(work)
+      if (allocated(iwork)) deallocate(iwork)
+    end if
+    call eig%DiagSym(a)
+  end subroutine diagonalize_srg
+
+  subroutine SRGFlow(this, Hin, Gen, alpha, rhs_zero_index, alpha_start, h_reference, spectra)
     class(SRGSolver), intent(inout) :: this
     type(DMat), intent(in) :: Hin, Gen
     real(8), intent(inout) :: alpha
     integer(4), intent(in), optional :: rhs_zero_index(:)
     real(8), intent(in), optional :: alpha_start
     type(DMat), intent(in), optional :: h_reference
+    real(8), intent(out), optional :: spectra(5,2)
 
     select case(this%mode)
     case("HFlow", "Hflow")
-      call SRGHflow(this, Hin, Gen, alpha, alpha_start, h_reference)
+      call SRGHflow(this, Hin, Gen, alpha, alpha_start, h_reference, spectra)
     case("ModifiedHFlow", "ModifiedHflow")
       call ModifiedSRGHflow(this, Hin, Gen, alpha, rhs_zero_index)
     case("OmegaFlow", "Omegaflow")
@@ -82,11 +119,12 @@ contains
     end select
   end subroutine SRGFlow
 
-  subroutine SRGHflow(this, Hin, Gen, alpha, alpha_start, h_reference)
+  subroutine SRGHflow(this, Hin, Gen, alpha, alpha_start, h_reference, spectra)
     use dvode_f90_m, only: set_opts, get_stats, release_arrays, vode_opts, dvode_f90
     class(SRGSolver), intent(inout) :: this
     type(DMat), intent(in) :: Hin, Gen
     type(DMat), intent(in), optional :: h_reference
+    real(8), intent(out), optional :: spectra(5,2)
     type(DMat) :: eta, rhs
     type(EigenSolSymD) :: sbare, seff
     real(8), intent(inout) :: alpha
@@ -100,9 +138,53 @@ contains
     type(vode_opts) :: options
     real(8) :: ti
 
+    integer(4),parameter :: bs=96
+    integer(4) :: off,lo,hi,nb,ib
+    integer(4),allocatable :: first(:),last(:)
+    logical :: symmetric_flow, blocked
+    real(8) :: skew, scale
+
     ti = omp_get_wtime()
 
     n = size(Hin%m, 1)
+    symmetric_flow = .false.
+    if (present(spectra)) then
+      ! Check the fixed generator once. H is mirrored on every RHS call.
+      skew = 0.d0
+      scale = 0.d0
+      !$omp parallel do private(j) reduction(max:skew,scale)
+      do i = 1,n
+        do j = 1,i
+          skew = max(skew,abs(Gen%m(i,j)-Gen%m(j,i)))
+          scale = max(scale,abs(Gen%m(i,j)),abs(Gen%m(j,i)))
+        end do
+      end do
+      !$omp end parallel do
+      symmetric_flow = skew <= 64.d0*epsilon(1.d0)*scale
+    end if
+    ! Trim only exact zero margins of fixed generator panels. At high
+    ! thread counts or for dense generators a single BLAS call wins.
+    blocked = symmetric_flow .and. n >= 1024 .and. omp_get_max_threads() <= 32
+    if (blocked) then
+      nb=(n+bs-1)/bs
+      allocate(first(nb),last(nb))
+      do ib=1,nb
+        off=(ib-1)*bs+1
+        lo=1
+        hi=n
+        do while(lo<hi)
+          if(any(Gen%m(off:min(n,off+bs-1),lo)/=0.d0))exit
+          lo=lo+1
+        end do
+        do while(hi>lo)
+          if(any(Gen%m(off:min(n,off+bs-1),hi)/=0.d0))exit
+          hi=hi-1
+        end do
+        first(ib)=lo
+        last(ib)=hi
+      end do
+      blocked = sum(last-first+1) < 0.65d0*nb*n
+    end if
     call eta%ini(n,n); call rhs%ini(n,n)
     n_ode = n * (n + 1) / 2
     allocate(vec_evolution(n_ode))
@@ -110,7 +192,7 @@ contains
     start_point = 0.d0
     if(present(alpha_start)) start_point = alpha_start
     !$omp parallel
-    !$omp do private(i, j)
+    !$omp do private(i, j) schedule(static,8)
     do i = 1, n
       do j = 1, i
         vec_evolution(i * (i - 1) / 2 + j) = hin%m(i,j)
@@ -126,9 +208,10 @@ contains
     !options = set_opts(sparse_j=.true., abserr=this%atol, relerr=this%rtol, mxstep=100000, nzswag=20000)
     call dvode_f90(h_equation, n_ode, vec_evolution, start_point, alpha, itask, istate, options)
     call get_stats(rstats, istats)
+    if (istate < 0) error stop 'SRG integration failed in DVODE'
     call release_arrays()
     !$omp parallel
-    !$omp do private(i, j)
+    !$omp do private(i, j) schedule(static,8)
     do i = 1, n
       do j = 1, i
         this%h%m(i,j) = vec_evolution(i * (i - 1) / 2 + j)
@@ -140,15 +223,26 @@ contains
     deallocate(vec_evolution)
     call eta%fin(); call rhs%fin()
 
-    if(present(h_reference)) then
-      call sbare%init(h_reference)
-      call sbare%DiagSym(h_reference)
-    else
-      call sbare%init(hin)
-      call sbare%DiagSym(hin)
-    end if
+    call sbare%init(hin)
     call seff%init(this%h)
-    call seff%DiagSym(this%h)
+    if (present(spectra)) then
+      if (present(h_reference)) then
+        call diagonalize_srg(h_reference, sbare)
+      else
+        call diagonalize_srg(hin, sbare)
+      end if
+      call diagonalize_srg(this%h, seff)
+      spectra = 0.d0
+      spectra(1:min(5_4,n),1) = sbare%eig%v(1:min(5_4,n))
+      spectra(1:min(5_4,n),2) = seff%eig%v(1:min(5_4,n))
+    else
+      if (present(h_reference)) then
+        call sbare%DiagSym(h_reference)
+      else
+        call sbare%DiagSym(hin)
+      end if
+      call seff%DiagSym(this%h)
+    end if
     do i = 1, n
       prod = dot_product(sbare%vec%m(:,i),seff%vec%m(:,i))
       if(prod < 0.d0) then
@@ -170,7 +264,7 @@ contains
       real(8), intent(out) :: dv(neq)
 
       !$omp parallel
-      !$omp do private(i, j)
+      !$omp do private(i, j) schedule(static,8)
       do i = 1, n
         do j = 1, i
           this%h%m(i,j) = v(i * (i - 1) / 2 + j)
@@ -180,6 +274,39 @@ contains
       !$omp end do
       !$omp end parallel
 
+      if (symmetric_flow) then
+        ! eta = GH - (GH)^T. Reuse rhs as scratch, then pack
+        ! [eta,H] = eta H + (eta H)^T directly into DVODE storage.
+        if (blocked) then
+          !$omp parallel do private(off,lo,hi) schedule(dynamic,1)
+          do ib=nb,1,-1
+            off=(ib-1)*bs+1
+            lo=first(ib)
+            hi=last(ib)
+            call dgemm('N','N',min(bs,n-off+1_4),n,hi-lo+1_4,1d0,Gen%m(off,lo),n,this%h%m(lo,1),n,0d0,rhs%m(off,1),n)
+          end do
+          !$omp end parallel do
+        else
+          call dgemm('N','N',n,n,n,1.d0,Gen%m,n,this%h%m,n,0.d0,rhs%m,n)
+        end if
+        !$omp parallel do private(j) schedule(static)
+        do i = 1,n
+          do j = 1,n
+            eta%m(j,i) = rhs%m(j,i) - rhs%m(i,j)
+          end do
+        end do
+        !$omp end parallel do
+        call dgemm('n','n', n, n, n, 1.d0, eta%m, n, this%h%m, n, 0.d0, rhs%m, n)
+        !$omp parallel do private(j) schedule(static,8)
+        do i = 1,n
+          do j = 1,i
+            dv(i*(i-1)/2+j) = rhs%m(i,j) + rhs%m(j,i)
+          end do
+        end do
+        !$omp end parallel do
+        return
+      end if
+
       !eta = (Gen * this%h) - (this%h * Gen)
       !rhs = (eta * this%h) - (this%h * eta)
       call dgemm('n','n', n, n, n, 1.d0, Gen%m, n, this%h%m, n, 0.d0, eta%m, n)
@@ -188,7 +315,7 @@ contains
       call dgemm('n','n', n, n, n,-1.d0, this%h%m, n, eta%m, n, 1.d0, rhs%m, n)
 
       !$omp parallel
-      !$omp do private(i, j)
+      !$omp do private(i, j) schedule(static,8)
       do i = 1, n
         do j = 1, i
           dv(i * (i - 1) / 2 + j) = rhs%m(i,j)

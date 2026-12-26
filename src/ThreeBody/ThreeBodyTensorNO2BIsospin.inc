@@ -129,7 +129,7 @@ contains
   subroutine InitThreeBodyLabTensorIsoChan(this, chbra, chket)
     class(MACRO_ADD_SUFX(ThreeBodyLabTensorIsoChan)), intent(inout) :: this
     type(ThreeBodyLabIsoChanNO2B), intent(in), target :: chbra, chket
-    if( chbra%GetNumberStates() * chket%GetNumberStates() == 0 ) return
+    if( chbra%GetNumberStates() == 0 .or. chket%GetNumberStates() == 0 ) return
     this%chbra => chbra
     this%chket => chket
     allocate( this%m( chbra%GetNumberStates(), chket%GetNumberStates()) )
@@ -152,7 +152,7 @@ contains
   subroutine InitThreeBodyTensorNO2BChIso(this, chbra, chket)
     class(MACRO_ADD_SUFX(ThreeBodyTensorNO2BChIso)), intent(inout) :: this
     type(NO2BThreeBodyIsoChan), intent(in), target :: chbra, chket
-    if( chbra%GetNumberStates() * chket%GetNumberStates() == 0 ) return
+    if( chbra%GetNumberStates() == 0 .or. chket%GetNumberStates() == 0 ) return
     this%chbra => chbra
     this%chket => chket
 
@@ -267,7 +267,7 @@ contains
         ibra = chbra_averaged%GetIndex(i1, i2, i3, t12)
         iket = chket_averaged%GetIndex(i4, i5, i6, t45)
         phase = chbra_averaged%GetPhase(i1,i2,i3,t12) * chket_averaged%GetPhase(i4,i5,i6,t45)
-        if(ibra * iket == 0) cycle
+        if(ibra == 0 .or. iket == 0) cycle
 #if defined(single_precision)
         tmp(ibra, iket) = tmp(ibra,iket) + factor * v_ch%m(bra,ket) * real(phase)
 #elif defined(half_precision)
@@ -321,7 +321,7 @@ contains
     nlket = lab_ket%GetNumberStates()
     Jbra = lab_bra%GetJ()
     Jket = lab_ket%GetJ()
-    if(nlbra*nlket < 1) return
+    if(nlbra < 1 .or. nlket < 1) return
     allocate(v3(nlbra,nlket))
     v3 = 0.d0
     ti = omp_get_wtime()
@@ -478,12 +478,12 @@ contains
     p3 = (-1)**(oc%l)
     ichbra = this%ms%GetIndex(T123,J12,P12,j3,p3)
     ichket = this%ms%GetIndex(T456,J45,P45,j3,p3)
-    if(ichbra*ichket == 0) return
+    if(ichbra == 0 .or. ichket == 0) return
     chbra => this%ms%GetChannel(ichbra)
     chket => this%ms%GetChannel(ichket)
     bra = chbra%TNcAB2Index(t12,oc%n,i1,i2)
     ket = chket%TNcAB2Index(t45,of%n,i4,i5)
-    if(bra * ket == 0) return
+    if(bra == 0 .or. ket == 0) return
     phase = dble( chbra%iphase(t12,oc%n,i1,i2) * chket%iphase(t45,of%n,i4,i5) )
     if( ichbra < ichket ) then
 #if defined(single_precision) || defined(half_precision)
@@ -539,12 +539,12 @@ contains
     p3 = (-1)**(oc%l)
     ichbra = this%ms%GetIndex(T123,J12,P12,j3,p3)
     ichket = this%ms%GetIndex(T456,J45,P45,j3,p3)
-    if(ichbra*ichket == 0) return
+    if(ichbra == 0 .or. ichket == 0) return
     chbra => this%ms%GetChannel(ichbra)
     chket => this%ms%GetChannel(ichket)
     bra = chbra%TNcAB2Index(t12,oc%n,i1,i2)
     ket = chket%TNcAB2Index(t45,of%n,i4,i5)
-    if(bra * ket == 0) return
+    if(bra == 0 .or. ket == 0) return
     phase = dble( chbra%iphase(t12,oc%n,i1,i2) * chket%iphase(t45,of%n,i4,i5) )
     if( ichbra < ichket ) then
 #if defined(single_precision) || defined(half_precision)
@@ -876,7 +876,7 @@ contains
       end do
     end do
 
-    if(cntbf > 1) then
+    if(cntbf > 0) then
       do cnt = 1, cntbf/10
         write(buffer,'(10f16.8)') v_buffer(10*(cnt-1)+1:10*cnt)
         err = gzip_writeline(fp, trim(buffer), len_trim(buffer))
@@ -1260,7 +1260,7 @@ contains
                                   read(runit,*) v( n )
                                 end do
                               else
-                                do n = 1, int((nelms - total_num)/10,kind(n))
+                                do n = 1, int(nelms - total_num,kind(n))
                                   read(runit,*) v( n )
                                 end do
                               end if
@@ -1409,7 +1409,7 @@ contains
                                 if(n > 0) then
                                   buffer = ""
                                   err = gzip_readline(fp, buffer, len(buffer))
-                                  read(buffer,*) v( nelms-n+1 : nelms )
+                                  read(buffer,*) v( nelms-total_num-n+1 : nelms-total_num )
                                 end if
                               end if
                             end if
@@ -1545,12 +1545,7 @@ contains
                                   read(runit,*) v( (n-1)*10+1 : n*10 )
                                 end do
                               else
-                                do n = 1, int((nelms - total_num)/10,kind(n))
-                                  read(runit,*) v( (n-1)*10+1 : n*10 )
-                                  if(nelms-total_num-10*n - ((nelms-total_num-10*n)/10)*10 > 0) then
-                                    read(runit,*) v(((nelms-total_num-10*n)/10)*10+1 : nelms)
-                                  end if
-                                end do
+                                read(runit,*) v(1:nelms-total_num)
                               end if
                             end if
                             total_num = total_num + 1
