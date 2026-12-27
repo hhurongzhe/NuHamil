@@ -587,7 +587,8 @@ contains
           tile%energy = e
           call group_angular_rows(q(:,lo:hi), m, jab(:m), perm(:m), tile%groups)
           tile%q = q(:,lo-1+perm(:m))
-          tile%row = original(lo-1+perm(:m))
+          tile%row = original(lo:hi)
+          tile%order = perm(:m)
         end associate
       end do
     end do
@@ -658,9 +659,9 @@ contains
       end do
     end do
     where(abs(tile%flab) < 1.d-16) tile%flab = 0.d0
-    ! Keep the original angular ordering in both SGEMMs. Only the
-    ! per-row lookup tables and the local FP64 accumulator use (tab,nc).
-    tile%order = perm
+    ! Compose the two permutations. T rows now follow increasing lab indices
+    ! within each tile, so an output strip only needs a prefix or a suffix.
+    tile%order = tile%order(perm)
     tile%q = tile%q(:,perm)
     deallocate(tile%groups)
 
@@ -810,21 +811,40 @@ contains
   end subroutine make_no2b_block
 
   ! Limit resident T storage to about 128 MiB, or one subchannel if larger.
-  ! A worker owns an ordered pair of lab tiles, including all contributions
-  ! to its original lower-triangle entries. No global nl x nl scratch is needed.
+  ! Every strip owns its lower-triangle entries for the current batch.
+  ! No global nl x nl scratch is needed.
   subroutine contract_no2b(this, vjac, result)
     class(TransJac2LabChanIsospinNO2BSingle), intent(in) :: this
     type(ThreeBodyJacOpIso), intent(in) :: vjac
     real(4), intent(out) :: result(:)
+    ! Reuse one projected panel across up to six tiles of the same energy.
+    ! Split the free lab index so every lower-triangle element has one owner.
+    integer, parameter :: nket = 6, width = 256, quantum = 128
+    type :: Strip
+      integer :: u, w, last_w, row, m, flip
+      integer(8) :: cost
+    end type Strip
+    type :: Buffers
+      real(4), allocatable :: packed(:), tmp(:,:), block(:,:,:)
+    end type Buffers
+    type(Strip), allocatable :: jobs(:)
+    type(Buffers) :: work
+    integer, allocatable :: lo(:), hi(:)
+    integer(8), allocatable :: load(:,:)
+    integer :: njobs, job
     type(matrix32), allocatable :: t(:,:)
-    type(ShellWorkspace) :: work
     type(sys) :: s
     integer(8), parameter :: max_elements = 32_8*1024*1024
     integer(8) :: total, extra
-    integer :: first, last, k, a, b, ch, n, nt, workers
+    integer :: first, last, k, a, ch, n, nt, workers
     real(8) :: time
 
     nt = size(this%tiles)
+    allocate(lo(nt), hi(nt), load(nt,nt), jobs(2*nt*nt*((tile_size+quantum-1)/quantum)))
+    do a = 1, nt
+      lo(a) = this%tiles(a)%row(1)
+      hi(a) = this%tiles(a)%row(size(this%tiles(a)%row))
+    end do
     result = 0.0
     first = 1
     do while(first <= this%NumberChannels)
@@ -854,11 +874,10 @@ contains
       !$omp end parallel do
       call timer%add(s%str("T coefficient"), omp_get_wtime()-time)
       time = omp_get_wtime()
-      !$omp parallel do collapse(2) schedule(dynamic) num_threads(workers) private(work)
-      do b = 1, nt
-        do a = 1, nt
-          call accumulate_pair(a, b, work)
-        end do
+      call plan_strips()
+      !$omp parallel do schedule(dynamic,1) num_threads(workers) private(work)
+      do job = 1, njobs
+        call accumulate_strip(jobs(job), work)
       end do
       !$omp end parallel do
       call timer%add(s%str("TMTransChannel"), omp_get_wtime()-time)
@@ -866,39 +885,208 @@ contains
       first = last+1
     end do
   contains
-    subroutine accumulate_pair(u, w, scratch)
-      integer, intent(in) :: u, w
-      type(ShellWorkspace), intent(inout) :: scratch
-      integer :: l, channel, ec, i, j, ia, ib, bra, ket
-      integer(8) :: idx
-      real(4), allocatable :: block(:,:)
+    ! Adjacent tiles of the same ket energy use the same Jacobi columns.
+    ! Keep at most nket such tiles in the output buffer for one bra strip.
+    subroutine plan_strips()
+      integer :: u, w, v, z, l, m, mstep, i, j, gap, nc, flip
+      integer(8) :: budget, all_work
+      type(Strip) :: key
 
-      associate(x => this%tiles(u), y => this%tiles(w))
-        if(maxval(x%row) < minval(y%row)) return
-        do l = first, last
-          if(.not.allocated(t(u,l)%x) .or. .not.allocated(t(w,l)%x)) cycle
-          if(.not.allocated(block)) then
-            allocate(block(size(x%row),size(y%row)))
-            block = 0.0
+      load = 0
+      all_work = 0
+      do u = 1, nt
+        m = size(this%tiles(u)%row)
+        w = 1
+        do while(w <= nt)
+          v = w
+          do while(v < min(nt,w+nket-1))
+            if(this%tiles(v+1)%energy /= this%tiles(w)%energy) exit
+            v = v+1
+          end do
+          ! Orient the product so the smaller shell usually sets the
+          ! inner dimension of the second GEMM. The two directions use
+          ! their own Jacobi blocks, even for real scalar interactions.
+          nc = 0
+          if(this%tiles(u)%energy >= this%tiles(w)%energy) then
+            do z = w, v
+              nc = nc + size(this%tiles(z)%row)
+            end do
           end if
-          channel = this%JacobiChannel(l)
-          ec = 2*this%Ncm(l) + this%Lcm(l)
-          ia = jpt(channel)%start(x%energy-ec)
-          ib = jpt(channel)%start(y%energy-ec)
-          call contract_pair(t(u,l)%x, t(w,l)%x, vjac%MatCh(channel,channel)%m, ia, ib, &
-              & 6.0, block, 1, 1, scratch)
+          if(nc > 0) then
+            do l = first, last
+              if(.not.allocated(t(u,l)%x) .or. .not.allocated(t(w,l)%x)) cycle
+              load(u,w) = load(u,w) + size(t(w,l)%x,2,kind=8)*(size(t(u,l)%x,2)+nc)
+            end do
+            all_work = all_work + m*load(u,w)
+          end if
+          w = v+1
         end do
-        if(.not.allocated(block)) return
-        do i = 1, size(x%row)
-          bra = x%row(i)
-          idx = int(bra,8)*(bra-1)/2
-          do j = 1, size(y%row)
-            ket = y%row(j)
-            if(ket <= bra) result(idx+ket) = result(idx+ket) + block(i,j)
+      end do
+
+      ! Split large tasks along free rows only. Neither the dot products
+      ! nor the accumulation over subchannels and Jacobi panels are split.
+      budget = max(1_8, all_work/(2*workers))
+      njobs = 0
+      do w = 1, nt
+        if(all(load(:,w) == 0)) cycle
+        v = w
+        do while(v < min(nt,w+nket-1))
+          if(this%tiles(v+1)%energy /= this%tiles(w)%energy) exit
+          v = v+1
+        end do
+        do u = 1, nt
+          if(load(u,w) == 0) cycle
+          m = size(this%tiles(u)%row)
+          mstep = min(int(tile_size,8), budget/load(u,w))
+          mstep = max(quantum, (mstep/quantum)*quantum)
+          mstep = min(mstep, 2*quantum)
+          do flip = 0, 1
+            if(flip == 1 .and. this%tiles(w)%energy == this%tiles(u)%energy) exit
+            do i = 1, m, mstep
+              j = min(m,i+mstep-1)
+              if(flip == 0 .and. this%tiles(u)%row(j) < minval(lo(w:v))) cycle
+              if(flip == 1 .and. this%tiles(u)%row(i) > maxval(hi(w:v))) cycle
+              njobs = njobs+1
+              jobs(njobs) = Strip(u, w, v, i, j-i+1, flip, load(u,w)*(j-i+1))
+            end do
           end do
         end do
-      end associate
-    end subroutine accumulate_pair
+      end do
+
+      ! Start expensive strips first to shorten the tail of each batch.
+      gap = njobs/2
+      do while(gap > 0)
+        do i = gap+1, njobs
+          key = jobs(i)
+          j = i
+          do while(j > gap)
+            if(jobs(j-gap)%cost >= key%cost) exit
+            jobs(j) = jobs(j-gap)
+            j = j-gap
+          end do
+          jobs(j) = key
+        end do
+        gap = gap/2
+      end do
+    end subroutine plan_strips
+
+    subroutine accumulate_strip(task, buf)
+      type(Strip), intent(in) :: task
+      type(Buffers), intent(inout) :: buf
+      integer :: u, w, m, ld, z, l, ec, channel, na, nb, ia, ib, off, n, i, j
+      integer :: nout, ids(nket), ncol(nket), start(nket), bottom, shift, bra, ket, top, p, mx
+      integer(8) :: idx
+
+      u = task%u
+      w = task%w
+      m = task%m
+      ld = size(this%tiles(u)%row)
+      top = this%tiles(u)%row(task%row+m-1)
+      bottom = this%tiles(u)%row(task%row)
+      nout = 0
+      mx = 0
+      ! In the ordered lab basis a strip can only intersect a prefix
+      ! of the other tile, or a suffix for the transposed contraction.
+      do z = w, task%last_w
+        if(task%flip == 0) then
+          if(lo(z) > top) cycle
+          shift = 0
+          j = count(this%tiles(z)%row <= top)
+        else
+          if(hi(z) < bottom) cycle
+          shift = count(this%tiles(z)%row < bottom)
+          j = size(this%tiles(z)%row)-shift
+        end if
+        nout = nout+1
+        ids(nout) = z
+        start(nout) = shift
+        ncol(nout) = j
+        mx = max(mx,ncol(nout))
+      end do
+      if(nout == 0) return
+      if(allocated(buf%block)) then
+        if(size(buf%block,1) < m .or. size(buf%block,2) < mx .or. size(buf%block,3) < nout) then
+          i = max(m, size(buf%block,1))
+          j = max(mx, size(buf%block,2))
+          p = max(nout, size(buf%block,3))
+          deallocate(buf%block)
+          allocate(buf%block(i,j,p))
+        end if
+      else
+        allocate(buf%block(m,mx,nout))
+      end if
+      do p = 1, nout
+        buf%block(1:m,1:ncol(p),p) = 0.0
+      end do
+      do l = first, last
+        if(.not.allocated(t(u,l)%x) .or. .not.allocated(t(w,l)%x)) cycle
+        channel = this%JacobiChannel(l)
+        ec = 2*this%Ncm(l) + this%Lcm(l)
+        ia = jpt(channel)%start(this%tiles(u)%energy-ec)
+        ib = jpt(channel)%start(this%tiles(w)%energy-ec)
+        na = size(t(u,l)%x,2)
+        nb = size(t(w,l)%x,2)
+        if(allocated(buf%packed)) then
+          if(size(buf%packed) < na*min(width,nb)) deallocate(buf%packed)
+        end if
+        if(.not.allocated(buf%packed)) allocate(buf%packed(na*min(width,nb)))
+        if(allocated(buf%tmp)) then
+          if(size(buf%tmp,1) < m) deallocate(buf%tmp)
+        end if
+        if(.not.allocated(buf%tmp)) allocate(buf%tmp(m,width))
+        do off = 0, nb-1, width
+          n = min(width,nb-off)
+          if(task%flip == 0) then
+            do j = 1, n
+              buf%packed(1+na*(j-1):na*j) = real(vjac%MatCh(channel,channel)%m(ia:ia+na-1,ib+off+j-1))
+            end do
+            call sgemm('N','N',m,n,na,1.0,t(u,l)%x(task%row,1),ld,buf%packed,na, &
+                & 0.0,buf%tmp,size(buf%tmp,1))
+          else
+            ! (T_w V_wu T_u^T)^T = T_u V_wu^T T_w^T. Do not substitute V_uw.
+            do j = 1, na
+              buf%packed(1+n*(j-1):n*j) = real(vjac%MatCh(channel,channel)%m(ib+off:ib+off+n-1,ia+j-1))
+            end do
+            call sgemm('N','T',m,n,na,1.0,t(u,l)%x(task%row,1),ld,buf%packed,n, &
+                & 0.0,buf%tmp,size(buf%tmp,1))
+          end if
+          do p = 1, nout
+            z = ids(p)
+            j = size(t(z,l)%x,1)
+            call sgemm('N','T',m,ncol(p),n,6.0,buf%tmp,size(buf%tmp,1),t(z,l)%x(start(p)+1,off+1),j, &
+                & 1.0,buf%block(1,1,p),size(buf%block,1))
+          end do
+        end do
+      end do
+      ! Select by original bra and ket indices, never by energy alone.
+      if(task%flip == 0) then
+        do i = 1, m
+          bra = this%tiles(u)%row(task%row+i-1)
+          idx = int(bra,8)*(bra-1)/2
+          do p = 1, nout
+            z = ids(p)
+            do j = 1, ncol(p)
+              ket = this%tiles(z)%row(j)
+              if(ket > bra) exit
+              result(idx+ket) = result(idx+ket) + buf%block(i,j,p)
+            end do
+          end do
+        end do
+      else
+        do p = 1, nout
+          z = ids(p)
+          do j = 1, ncol(p)
+            bra = this%tiles(z)%row(start(p)+j)
+            idx = int(bra,8)*(bra-1)/2
+            do i = 1, m
+              ket = this%tiles(u)%row(task%row+i-1)
+              if(ket > bra) exit
+              result(idx+ket) = result(idx+ket) + buf%block(i,j,p)
+            end do
+          end do
+        end do
+      end if
+    end subroutine accumulate_strip
   end subroutine contract_no2b
 #endif
 
