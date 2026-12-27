@@ -395,11 +395,12 @@ contains
     this%NumberLabStates = 0
   end subroutine FinTCoefs
 
-  subroutine InitTCoefs(this, chan, N)
+  subroutine InitTCoefs(this, chan, N, scalar_only)
     use MyLibrary, only: triag
     class(MACRO_ADD_SUFX(TCoefs)), intent(inout) :: this
     type(MACRO_ADD_SUFX(TransJac2LabChannelIsospin)), intent(in) :: chan
     integer, intent(in) :: N
+    logical, intent(in), optional :: scalar_only
     type(MACRO_ADD_SUFX(TCoefs)) :: temp
     integer :: n_nas, n_as, n_lab
     type(sys) :: s
@@ -409,8 +410,18 @@ contains
     if(n_nas == 0 .or. n_as == 0 .or. n_lab == 0) return
 
     call set_lab_jacobi_cm_indices(this, chan, N, n_nas, n_as, n_lab, .true.)
-    call set_lab_jacobi_cm_indices(temp, chan, N, n_nas, n_as, n_lab, .true.)
     allocate(this%mat( this%GetNumberASJacCMStates(), this%GetNumberLabStates() ))
+#if defined(single_precision) && !defined(old_tcoefs)
+    if(present(scalar_only)) then
+      if(scalar_only) then
+        time = omp_get_wtime()
+        call set_scalar_tcoefs(this, chan)
+        call timer%Add(s%str("T coefficient (AS|Lab)"), omp_get_wtime() - time)
+        return
+      end if
+    end if
+#endif
+    call set_lab_jacobi_cm_indices(temp, chan, N, n_nas, n_as, n_lab, .true.)
     allocate(temp%mat( this%GetNumberNASJacCMStates(),this%GetNumberLabStates() ))
 #if defined(half_precision) || defined(single_precision)
     this%mat(:,:) = 0.0
@@ -428,6 +439,91 @@ contains
     call temp%fin()
 
   end subroutine InitTCoefs
+
+#if defined(single_precision) && !defined(old_tcoefs)
+  subroutine set_scalar_tcoefs(this, chan)
+    use ThreeBodyTransformBlocks, only: group_angular_rows, radial_column
+    class(MACRO_ADD_SUFX(TCoefs)), intent(inout) :: this
+    type(MACRO_ADD_SUFX(TransJac2LabChannelIsospin)), intent(in) :: chan
+    type(MACRO_ADD_SUFX(ThreeBodyLabQNs)), pointer :: lab
+    type(MACRO_ADD_SUFX(ASJacobiCMQNs)), pointer :: as
+    type(ThreeBodyJacIsoChan), pointer :: ChJac
+    type(NonAntisymmetrizedIsoQNs3), pointer :: nas
+    integer, parameter :: tile = 512
+    integer :: i, k, J, j_nas, nlab, ng, g, h, nsets, first, last, n, m, row, na, nb
+    integer, allocatable :: q(:,:), jab(:), perm(:), groups(:), starts(:), bounds(:), local_groups(:)
+    real(4), allocatable :: cfp(:,:), raw(:,:), projected(:,:)
+
+    ! Lab columns at fixed energy can share the angular sums and the
+    ! second TM bracket. Keep the original column order in the final T.
+    J = chan%ChLab%GetJ()
+    nlab = this%GetNumberLabStates()
+    allocate(q(10,nlab),jab(nlab),perm(nlab))
+    do i = 1, nlab
+      lab => chan%GetLab(this%LabIndex(i))
+      q(:,i) = [lab%o1%n,lab%o1%l,lab%o1%j,lab%o2%n,lab%o2%l,lab%o2%j, &
+          & lab%o3%n,lab%o3%l,lab%o3%j,lab%t12]
+      jab(i) = lab%j12
+    end do
+    call group_angular_rows(q,nlab,jab,perm,groups)
+    q = q(:,perm)
+    jab = jab(perm)
+    ng = size(groups)-1
+    allocate(bounds(ng+1))
+    bounds(1) = 1
+    nsets = 1
+    do g = 2, ng
+      i = groups(g)
+      if(jab(i) == jab(i-1) .and. all(q(8:9,i) == q(8:9,i-1)) .and. &
+          & groups(g+1)-groups(bounds(nsets)) <= tile) cycle
+      nsets = nsets+1
+      bounds(nsets) = g
+    end do
+    bounds(nsets+1) = ng+1
+
+    ! set_channel_indices lists each CFP shell in canonical AS order.
+    ! One work item builds only its NAS panel and projects disjoint AS rows.
+    allocate(starts(this%GetNumberASJacCMStates()))
+    n = 0
+    do i = 1, this%GetNumberASJacCMStates()
+      as => chan%GetASJacCM(this%ASJacCMIndex(i))
+      if(as%i /= 1) cycle
+      n = n+1
+      starts(n) = i
+    end do
+    !$omp parallel do schedule(dynamic) private(i,k,j_nas,row,as,ChJac,na,nb,cfp,raw,projected,g,h,first,last,m,nas,local_groups)
+    do i = n, 1, -1
+      row = starts(i)
+      as => chan%GetASJacCM(this%ASJacCMIndex(row))
+      ChJac => chan%SpJac%GetChannel(as%jrel,(-1)**as%E,chan%ChLab%GetT())
+      na = ChJac%cfp(as%E)%GetNumberNAStates()
+      nb = ChJac%cfp(as%E)%GetNumberAStates()
+      allocate(cfp(nb,na))
+      cfp = real(ChJac%cfp(as%E)%m)
+      do k = 1, nsets
+        g = bounds(k)
+        h = bounds(k+1)
+        first = groups(g)
+        last = groups(h)-1
+        m = last-first+1
+        allocate(raw(m,na),projected(nb,m),local_groups(h-g+1))
+        local_groups = groups(g:h)-first+1
+        do j_nas = 1, na
+          nas => ChJac%GetNAS(as%E,j_nas)
+          call radial_column(q(:,first:last),m,raw(:,j_nas),jab(first),as%Ncm,as%Lcm, &
+              & nas%GetN12(),nas%GetL12(),nas%GetS12(),nas%GetJ12(),nas%GetT12(), &
+              & nas%GetN3(),nas%GetL3(),nas%GetJ3(),as%jrel,J, &
+              & Lls,e3o3,e2o4,ls2j_2,tmbk_1,tmbk_2,local_groups)
+        end do
+        call sgemm('N','T',nb,m,na,1.0,cfp,nb,raw,m,0.0,projected,nb)
+        this%mat(row:row+nb-1,perm(first:last)) = projected
+        deallocate(raw,projected,local_groups)
+      end do
+      deallocate(cfp)
+    end do
+    !$omp end parallel do
+  end subroutine set_scalar_tcoefs
+#endif
 
 #ifdef old_tcoefs
   subroutine set_nas_tcoefs(this, chan)
@@ -796,12 +892,13 @@ contains
     this%NumberLabStates = 0
   end subroutine FinTransJac2LabChannel
 
-  subroutine InitTransJac2LabChannel(this, ChLab, SpJac, Nmax, NBlock)
+  subroutine InitTransJac2LabChannel(this, ChLab, SpJac, Nmax, NBlock, scalar_only)
     class(MACRO_ADD_SUFX(TransJac2LabChannelIsospin)), intent(inout) :: this
     type(ThreeBodyJacIsoSpace), intent(in), target :: SpJac
     type(ThreeBodyLabIsoChan), intent(in), target :: ChLab
     integer, intent(in) :: Nmax
     integer, intent(in) :: NBlock
+    logical, intent(in), optional :: scalar_only
     integer :: n_as, n_nas, n_lab, N
     this%ChLab => ChLab
     this%SpJac => SpJac
@@ -811,7 +908,7 @@ contains
     call set_channel_indices(this, n_as, n_nas, n_lab, .true.)
     allocate(this%N3max(0:this%GetNmax() ) )
     do N = 0, this%GetNmax()
-      call this%N3max(N)%init( this, N )
+      call this%N3max(N)%init( this, N, scalar_only )
     end do
 
   end subroutine InitTransJac2LabChannel
@@ -936,12 +1033,13 @@ contains
     this%is_Constructed=.false.
   end subroutine FinTransJac2LabSpace
 
-  subroutine InitTransJac2LabSpace(this, SpJac, SpLab, e3max, Jmax, Nblock)
+  subroutine InitTransJac2LabSpace(this, SpJac, SpLab, e3max, Jmax, Nblock, scalar_only)
     use ThreeBodyJacobiSpace
     class(MACRO_ADD_SUFX(TransJac2LabSpaceIsospin)), intent(inout) :: this
     type(ThreeBodyJacIsoSpace), intent(in), target :: SpJac
     type(ThreeBodyLabIsoSpace), intent(in), target :: SpLab
     integer, intent(in) :: e3max, Jmax, Nblock
+    logical, intent(in), optional :: scalar_only
     integer :: ich
     if(myrank == 0) then
       write(*,'("# Calculating Transformation coefficient ...")')
@@ -956,7 +1054,7 @@ contains
     allocate(this%jpt(this%NChan))
     do ich = 1, this%GetNumberChannels()
       if(myrank==0) write(*,'(a,i4,a,i4)') "calculating T-Coefs channel: ", ich, "/", this%NChan
-      call this%jpt(ich)%init( SpLab%GetChannel(ich), SpJac, this%GetNmax(), this%NBlock )
+      call this%jpt(ich)%init( SpLab%GetChannel(ich), SpJac, this%GetNmax(), this%NBlock, scalar_only )
     end do
 
     call release_couplings_for_tcoefs()
@@ -1011,11 +1109,12 @@ contains
     call Ls%init(0,2*Nmax,.false., 0,2*Nmax,.false., 1,3,.true.)
     call ls2j_3%init(0,2*Nmax,.false., 0,2,.false., 0,2*Nmax,.false., 1,1,.true.)
 #else
-    call Lls%init(0,2*Nmax,.false., 0,2*Nmax,.false., 0,2,.false.)
-    call e3o3%init(0,2*Nmax+2,.false.,0,2*Nmax,.false., 1,2*Nmax+1,.true.)
-    call e2o4%init(0,2*Nmax,.false.,1,2*Nmax+1,.true., 0,2*Nmax+2,.false.)
+    ! The total orbital energy is bounded by Nmax, with at most spin 3/2.
+    call Lls%init(0,2*Nmax,.false., 0,2*Nmax,.false., 0,2,.false., jsum_dmax=2*Nmax+2)
+    call e3o3%init(0,2*Nmax+2,.false.,0,2*Nmax,.false., 1,2*Nmax+1,.true., jsum_dmax=2*Nmax+3)
+    call e2o4%init(0,2*Nmax,.false.,1,2*Nmax+1,.true., 0,2*Nmax+2,.false., jsum_dmax=2*Nmax+3)
 #endif
-    call ls2j_2%init(0,2*Nmax,.false., 1,1,.true., 0,2*Nmax,.false., 1,1,.true.)
+    call ls2j_2%init(0,2*Nmax,.false., 1,1,.true., 0,2*Nmax,.false., 1,1,.true., jsum_dmax=2*Nmax+2)
     call tmbk_1%init(Nmax, 1.d0)
     call tmbk_2%init(Nmax, 2.d0)
   end subroutine store_couplings_for_tcoefs

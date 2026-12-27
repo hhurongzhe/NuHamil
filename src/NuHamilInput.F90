@@ -73,7 +73,9 @@
 ! spin_tensor_decomposition: integer, spin rank for the spin tensor decomposition.
 ! files_combined: character, file names that you want to combine.
 ! weights_combined: character, weightss that you want to use for the combined files.
-! lab_3bme_precision: character, precision of 3N matrix elements. One can choose 'half', 'single', or 'double'.
+! lab_3bme_precision: 'half', 'single' (default), or 'double'.
+!   Scalar NO2B generation uses FP32 in the lab frame, including channel files.
+!   This setting selects final output precision only for that path.
 ! path_to_NNrel: character, path to dump NN interaction file in the relative coordinate.
 ! path_to_hebeler_files: character: path to Kai's HDF files.
 ! fname_jacobi_op_for_trans2lab: character, file name of the operator in the 3N Jacobi coordinate that you want to transform.

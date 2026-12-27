@@ -6,6 +6,15 @@
   public :: MACRO_ADD_SUFX(TransJac2LabChanIsospinNO2B)
 
   private
+#ifdef single_precision
+  integer, parameter :: tile_size = 512
+  type :: LabTile
+    integer, allocatable :: edge(:,:), idx(:,:,:,:), order(:)
+    real(8), allocatable :: tm1(:,:), flab(:,:,:), ha(:), hb(:)
+    integer :: energy
+    integer, allocatable :: row(:), q(:,:), groups(:)
+  end type LabTile
+#endif
   type :: MACRO_ADD_SUFX(TransJac2LabChanIsospinNO2B)
     type(MACRO_ADD_SUFX(TCoefs)), allocatable :: Chan(:)
     integer, private, allocatable :: JacobiChannel(:)
@@ -15,6 +24,11 @@
     type(ThreeBodyJacIsoSpace), pointer :: SpJac
     type(ThreeBodyLabIsoChanNO2B), pointer :: ChLab
     type(MACRO_ADD_SUFX(ThreeBodyLabQNs)), allocatable :: Lab(:)
+#ifdef single_precision
+    type(LabTile), allocatable, private :: tiles(:)
+    integer, private :: workers = 1
+    logical :: scalar_blocks = .false.
+#endif
     integer, private :: Nmax = -1
     integer, private :: NumberChannels = 0
   contains
@@ -34,6 +48,9 @@
     procedure :: GetP3
     procedure :: GetNmax
     procedure :: GetMemory
+#ifdef single_precision
+    procedure :: contract_no2b
+#endif
     procedure :: store_couplings
     procedure :: release_couplings
     procedure :: GetLabFromIndex
@@ -47,6 +64,10 @@
     real(4), allocatable :: cfp(:,:)
 #elif defined(double_precision)
     real(8), allocatable :: cfp(:,:)
+#endif
+#ifdef single_precision
+    type(matrix32), allocatable :: shell(:)
+    integer, allocatable :: start(:)
 #endif
   end type cfp_channel
   type(cfp_channel), allocatable, private :: jpt(:)
@@ -62,6 +83,18 @@ contains
     real(8) :: memory
     integer :: ch
     memory = 0.d0
+#ifdef single_precision
+    if(this%scalar_blocks) then
+      ! Count persistent grouping metadata. T is streamed in contract_no2b.
+      do ch = 1, size(this%tiles)
+        associate(tile => this%tiles(ch))
+          memory = memory + 4.d0*(size(tile%q)+size(tile%row)+size(tile%edge)+size(tile%idx)+size(tile%order))/1024.d0**3
+          memory = memory + 8.d0*(size(tile%tm1)+size(tile%flab)+size(tile%ha)+size(tile%hb))/1024.d0**3
+        end associate
+      end do
+      return
+    end if
+#endif
     do ch = 1, this%GetNumberChannels()
       memory = memory + this%Chan(ch)%GetMemory()
     end do
@@ -161,11 +194,16 @@ contains
   subroutine FinTransJac2LabChannelIsospinNO2B(this)
     class(MACRO_ADD_SUFX(TransJac2LabChanIsospinNO2B)), intent(inout) :: this
     integer :: ch
-    do ch = 1, this%GetNumberChannels()
-      call this%Chan(ch)%fin()
-    end do
+#ifdef single_precision
+    if(allocated(this%tiles)) deallocate(this%tiles)
+#endif
+    if(allocated(this%Lab)) then
+      do ch = 1, this%GetNumberChannels()
+        call this%Chan(ch)%fin()
+      end do
+      deallocate(this%Lab)
+    end if
     deallocate(this%JacNLcm2index)
-    deallocate(this%Lab)
     deallocate(this%Chan)
     deallocate(this%JacobiChannel)
     deallocate(this%Ncm)
@@ -192,6 +230,24 @@ contains
     sps => ChLab%sps
     call set_transjac2lab_indices(this, NChan, .false.)
     call set_transjac2lab_indices(this, NChan, .true.)
+#ifdef single_precision
+    if(this%scalar_blocks) then
+      block
+        integer, allocatable :: q(:,:)
+        allocate(q(10,ChLab%GetNumberStates()))
+        do idx = 1, size(q,2)
+          ABCT = ChLab%GetABCT(idx)
+          associate(a => sps%orb(ABCT(1)), b => sps%orb(ABCT(2)), c => sps%orb(ABCT(3)))
+            q(:,idx) = [a%n, a%l, a%j, b%n, b%l, b%j, c%n, c%l, c%j, ABCT(4)]
+          end associate
+        end do
+        this%workers = max(1,n_threads_tcoef_no2b)
+        call group_no2b(this, q)
+      end block
+      call timer%add(s%str("T coefficient, set indices"), omp_get_wtime()-time)
+      return
+    end if
+#endif
     allocate(this%Lab(this%ChLab%GetNumberStates()))
     n_lab = this%ChLab%GetNumberStates()
     do idx = 1, n_lab
@@ -502,22 +558,387 @@ contains
     end function func_tcoef
   end subroutine set_transjac2lab_as_lab
 
-  subroutine store_couplings(this, jac, Nmax)
-    class(MACRO_ADD_SUFX(TransJac2LabChanIsospinNO2B)), intent(in) :: this
+#ifdef single_precision
+  ! A tile contains lab rows of one energy. Initially, consecutive rows
+  ! with identical angular quantum numbers share the Wigner factors.
+  subroutine group_no2b(this, q)
+    class(TransJac2LabChanIsospinNO2BSingle), intent(inout) :: this
+    integer, intent(inout) :: q(:,:)
+    integer, allocatable :: first(:), row(:), original(:)
+    integer :: i, lo, hi, n, m, e, k, perm(tile_size), jab(tile_size)
+    call group_lab_rows(q, this%Nmax, first, row)
+    allocate(original(size(row)))
+    do i = 1, size(row)
+      original(row(i)) = i
+    end do
+    n = 0
+    do e = 0, this%Nmax
+      n = n + (first(e+1)-first(e)+tile_size-1)/tile_size
+    end do
+    allocate(this%tiles(n))
+    jab = this%GetJ12()
+    k = 0
+    do e = this%Nmax, 0, -1
+      do lo = first(e), first(e+1)-1, tile_size
+        hi = min(lo+tile_size, first(e+1))-1
+        m = hi-lo+1
+        k = k+1
+        associate(tile => this%tiles(k))
+          tile%energy = e
+          call group_angular_rows(q(:,lo:hi), m, jab(:m), perm(:m), tile%groups)
+          tile%q = q(:,lo-1+perm(:m))
+          tile%row = original(lo-1+perm(:m))
+        end associate
+      end do
+    end do
+    !$omp parallel do schedule(dynamic) num_threads(min(this%workers,max(1,n)))
+    do i = 1, size(this%tiles)
+      call prepare_pair(this%tiles(i), jab(1))
+    end do
+    !$omp end parallel do
+  end subroutine group_no2b
+
+  ! All Jacobi columns contributing to a tile share E_lab, Jab and lc,jc.
+  ! Reorder the rows by (tab,nc), retaining the original output permutation.
+  ! The first TM bracket then depends only on (lab,n12,l12,lit) and the row,
+  ! irrespective of the CM motion, spectator and relative total angular momentum.
+  subroutine prepare_pair(tile, jab)
+    use MyLibrary, only: hat
+    type(LabTile), intent(inout) :: tile
+    integer, intent(in) :: jab
+    integer :: m, nmax, e, i, k, nc, t, lo, hi, la, lb, ja, jb, n12, l12, lab, s12
+    integer :: lit, nit, idx, ld, limit, perm(size(tile%row)), old(size(tile%row))
+    integer, allocatable :: next(:,:)
+
+    m = size(tile%row)
+    nmax = maxval(tile%q(7,:))
+    allocate(tile%edge(0:nmax+1,0:1), next(0:nmax,0:1))
+    next = 0
+    do i = 1, m
+      nc = tile%q(7,i)
+      t = tile%q(10,i)
+      next(nc,t) = next(nc,t) + 1
+    end do
+    k = 1
+    do t = 0, 1
+      do nc = 0, nmax
+        tile%edge(nc,t) = k
+        k = k + next(nc,t)
+        next(nc,t) = tile%edge(nc,t)
+      end do
+      tile%edge(nmax+1,t) = k
+    end do
+    do i = 1, m
+      nc = tile%q(7,i)
+      t = tile%q(10,i)
+      k = next(nc,t)
+      perm(k) = i
+      old(i) = k
+      next(nc,t) = k+1
+    end do
+
+    ! Only four spin/orbital couplings are possible at a given Jab.
+    allocate(tile%flab(m,-1:1,0:1), tile%ha(m), tile%hb(m))
+    tile%flab = 0.d0
+    do i = 1, size(tile%groups)-1
+      lo = tile%groups(i)
+      hi = tile%groups(i+1)-1
+      la = tile%q(2,lo)
+      ja = tile%q(3,lo)
+      lb = tile%q(5,lo)
+      jb = tile%q(6,lo)
+      tile%ha(old(lo:hi)) = hat(ja)
+      tile%hb(old(lo:hi)) = hat(jb)
+      do s12 = 0, 1
+        do lab = max(abs(jab-s12),abs(la-lb)), min(jab+s12,la+lb)
+          associate(f => tile%flab(:,lab-jab,s12))
+            f(old(lo:hi)) = dble(2*lab+1)*ls2j_2%get(2*la,1,ja,2*lb,1,jb,2*lab,2*s12,2*jab)
+          end associate
+        end do
+      end do
+    end do
+    where(abs(tile%flab) < 1.d-16) tile%flab = 0.d0
+    ! Keep the original angular ordering in both SGEMMs. Only the
+    ! per-row lookup tables and the local FP64 accumulator use (tab,nc).
+    tile%order = perm
+    tile%q = tile%q(:,perm)
+    deallocate(tile%groups)
+
+    ! Energy conservation fixes 2*nit = e - 2*nc - 2*n12 - l12 - lit.
+    e = tile%energy - tile%q(8,1)
+    allocate(tile%idx(0:e,0:e,0:e/2,-1:1))
+    idx = 0
+    do lab = max(0,jab-1), jab+1
+      do n12 = 0, e/2
+        do l12 = 0, e-2*n12
+          ld = e-2*n12-l12
+          do lit = abs(lab-l12), min(ld,lab+l12)
+            if(mod(ld-lit,2) /= 0) cycle
+            idx = idx + 1
+            tile%idx(lit,l12,n12,lab-jab) = idx
+          end do
+        end do
+      end do
+    end do
+    allocate(tile%tm1(m,idx))
+    do lab = max(0,jab-1), jab+1
+      do n12 = 0, e/2
+        do l12 = 0, e-2*n12
+          ld = e-2*n12-l12
+          do lit = abs(lab-l12), min(ld,lab+l12)
+            if(mod(ld-lit,2) /= 0) cycle
+            idx = tile%idx(lit,l12,n12,lab-jab)
+            limit = (ld-lit)/2
+            do t = 0, 1
+              do nc = 0, min(limit,nmax)
+                nit = limit-nc
+                do k = tile%edge(nc,t), tile%edge(nc+1,t)-1
+                  la = tile%q(2,k)
+                  lb = tile%q(5,k)
+                  tile%tm1(k,idx) = 0.d0
+                  if(lab < abs(la-lb) .or. lab > la+lb) cycle
+                  tile%tm1(k,idx) = tmbk_1%get(nit,lit,n12,l12,tile%q(1,k),la,tile%q(4,k),lb,lab)
+                end do
+              end do
+            end do
+          end do
+        end do
+      end do
+    end do
+  end subroutine prepare_pair
+
+  subroutine pair_column(tile, m, col, jab, Ncm, Lcm, n12, l12, s12, j12, t12, n3, l3, j3, jrel, J)
+    use MyLibrary, only: hat
+    type(LabTile), intent(in) :: tile
+    integer, intent(in) :: m, jab, Ncm, Lcm, n12, l12, s12, j12, t12, n3, l3, j3, jrel, J
+    real(4), intent(out) :: col(m)
+    integer :: lab, lit, lit_min, lit_max, LLam_min, LLam_max, LLam, lam_min, lam_max, lam
+    integer :: lo, hi, lc, jc, limit, nc, maxnc, k, idx, ld
+    real(8) :: r(m), flit, fLLam, flam, ls, tmp
+    real(8) :: right(0:ubound(tile%edge,1)-1,0:tile%energy)
+    logical :: ready(0:tile%energy)
+
+    lc = tile%q(8,1)
+    jc = tile%q(9,1)
+    col = 0.0
+    lo = tile%edge(0,t12)
+    hi = tile%edge(ubound(tile%edge,1),t12)-1
+    if(lo > hi) return
+    ld = 2*Ncm+Lcm+2*n3+l3-lc
+    if(ld < 2*tile%q(7,lo)+abs(jab-j12)) return
+    r(lo:hi) = 0.d0
+    ready = .false.
+    do lab = abs(jab-s12), jab+s12
+      lit_min = max(abs(lab-l12), abs(jab-j12))
+      lit_max = min(lab+l12, jab+j12, ld-2*tile%q(7,lo))
+      lit_min = lit_min + modulo(ld-lit_min,2)
+      do lit = lit_min, lit_max, 2
+        LLam_min = max(abs(2*j12-J), abs(2*lit-jc), abs(2*Lcm-j3))
+        LLam_max = min(    2*j12+J,      2*lit+jc,      2*Lcm+j3)
+        if(LLam_min > LLam_max) cycle
+        ls = Lls%get(2*lit,2*l12,2*lab,2*s12,2*jab,2*j12)
+        if(ls == 0.d0) cycle
+        idx = tile%idx(lit,l12,n12,lab-jab)
+        limit = (ld-lit)/2
+        maxnc = min(limit,ubound(tile%edge,1)-1)
+        ! At fixed NAS, the spectator sum depends on lit and nc only.
+        if(.not. ready(lit)) then
+          ready(lit) = .true.
+          right(:maxnc,lit) = 0.d0
+          do LLam = LLam_min, LLam_max, 2
+            fLLam = (-1.d0)**((LLam-jrel)/2) * dble(LLam+1) * &
+                & e3o3%get(2*j12,2*lit,2*jab,jc,J,LLam) * &
+                & e2o4%get(2*Lcm,j3,LLam,2*j12,J,jrel)
+            if(abs(fLLam) < 1.d-16) cycle
+            lam_min = max(abs(lit-lc), abs(1-LLam)/2, abs(Lcm-l3))
+            lam_max = min(    lit+lc,     (1+LLam)/2,     Lcm+l3)
+            do lam = lam_min, lam_max
+              flam = dble(2*lam+1) * e3o3%get(2*lit,2*lc,2*lam,1,LLam,jc) * &
+                  & e3o3%get(2*Lcm,2*l3,2*lam,1,LLam,j3)
+              do nc = 0, maxnc
+                if(tile%edge(nc,t12) == tile%edge(nc+1,t12)) cycle
+                tmp = flam * tmbk_2%get(Ncm,Lcm,n3,l3,limit-nc,lit,nc,lc,lam)
+                if(abs(tmp) < 1.d-16) cycle
+                right(nc,lit) = right(nc,lit) + tmp * fLLam
+              end do
+            end do
+          end do
+        end if
+        do nc = 0, maxnc
+          if(right(nc,lit) == 0.d0) cycle
+          !$omp simd private(flit)
+          do k = tile%edge(nc,t12), tile%edge(nc+1,t12)-1
+            flit = tile%tm1(k,idx) * ls
+            if(abs(flit) >= 1.d-16) r(k) = r(k) + right(nc,lit) * tile%flab(k,lab-jab,s12) * flit
+          end do
+        end do
+      end do
+    end do
+    col(tile%order(lo:hi)) = real(r(lo:hi) * tile%ha(lo:hi) * tile%hb(lo:hi) * hat(jc) * hat(2*jab) * hat(2*s12) * &
+        & hat(2*j12) * hat(j3) * hat(jrel) * (-1.d0)**(s12+l12+1+j12+lc+l3+(jc+J)/2))
+  end subroutine pair_column
+
+  ! Form only the T block allowed by E_lab = N + 2*Ncm + Lcm.
+  subroutine make_no2b_block(this, k, tile, t)
+    class(TransJac2LabChanIsospinNO2BSingle), intent(in) :: this
+    integer, intent(in) :: k
+    type(LabTile), intent(in) :: tile
+    type(matrix32), intent(out) :: t
+    type(ThreeBodyJacIsoChan), pointer :: jac
+    type(NonAntisymmetrizedIsoQNs3), pointer :: nas
+    integer :: n, ch, ncm, lcm, i, m, nn, na
+    real(4), allocatable :: raw(:,:)
+
+    ch = this%JacobiChannel(k)
+    ncm = this%Ncm(k)
+    lcm = this%Lcm(k)
+    n = tile%energy - 2*ncm - lcm
+    if(n < 0 .or. n > ubound(jpt(ch)%shell,1)) return
+    if(.not.allocated(jpt(ch)%shell(n)%x)) return
+    jac => this%SpJac%GetChannel(ch)
+    m = size(tile%row)
+    nn = size(jpt(ch)%shell(n)%x,1)
+    na = size(jpt(ch)%shell(n)%x,2)
+    allocate(raw(m,nn), t%x(m,na))
+    do i = 1, nn
+      nas => jac%GetNAS(n,i)
+      call pair_column(tile, m, raw(:,i), this%GetJ12(), ncm, lcm, &
+          & nas%GetN12(), nas%GetL12(), nas%GetS12(), nas%GetJ12(), nas%GetT12(), &
+          & nas%GetN3(), nas%GetL3(), nas%GetJ3(), jac%GetJ(), this%GetJ())
+    end do
+    call sgemm('N','N',m,na,nn,1.0,raw,m,jpt(ch)%shell(n)%x,nn,0.0,t%x,m)
+  end subroutine make_no2b_block
+
+  ! Limit resident T storage to about 128 MiB, or one subchannel if larger.
+  ! A worker owns an ordered pair of lab tiles, including all contributions
+  ! to its original lower-triangle entries. No global nl x nl scratch is needed.
+  subroutine contract_no2b(this, vjac, result)
+    class(TransJac2LabChanIsospinNO2BSingle), intent(in) :: this
+    type(ThreeBodyJacOpIso), intent(in) :: vjac
+    real(4), intent(out) :: result(:)
+    type(matrix32), allocatable :: t(:,:)
+    type(ShellWorkspace) :: work
+    type(sys) :: s
+    integer(8), parameter :: max_elements = 32_8*1024*1024
+    integer(8) :: total, extra
+    integer :: first, last, k, a, b, ch, n, nt, workers
+    real(8) :: time
+
+    nt = size(this%tiles)
+    result = 0.0
+    first = 1
+    do while(first <= this%NumberChannels)
+      total = 0
+      last = first-1
+      do k = first, min(first+31,this%NumberChannels)
+        ch = this%JacobiChannel(k)
+        extra = 0
+        do a = 1, nt
+          n = this%tiles(a)%energy - 2*this%Ncm(k) - this%Lcm(k)
+          if(n < 0 .or. n > ubound(jpt(ch)%shell,1)) cycle
+          extra = extra + size(this%tiles(a)%row,kind=8)*(jpt(ch)%start(n+1)-jpt(ch)%start(n))
+        end do
+        if(k > first .and. total+extra > max_elements) exit
+        last = k
+        total = total + extra
+      end do
+      allocate(t(nt,first:last))
+      workers = min(this%workers, max(1,nt*max(nt,last-first+1)))
+      time = omp_get_wtime()
+      !$omp parallel do collapse(2) schedule(dynamic) num_threads(workers)
+      do k = first, last
+        do a = 1, nt
+          call make_no2b_block(this, k, this%tiles(a), t(a,k))
+        end do
+      end do
+      !$omp end parallel do
+      call timer%add(s%str("T coefficient"), omp_get_wtime()-time)
+      time = omp_get_wtime()
+      !$omp parallel do collapse(2) schedule(dynamic) num_threads(workers) private(work)
+      do b = 1, nt
+        do a = 1, nt
+          call accumulate_pair(a, b, work)
+        end do
+      end do
+      !$omp end parallel do
+      call timer%add(s%str("TMTransChannel"), omp_get_wtime()-time)
+      deallocate(t)
+      first = last+1
+    end do
+  contains
+    subroutine accumulate_pair(u, w, scratch)
+      integer, intent(in) :: u, w
+      type(ShellWorkspace), intent(inout) :: scratch
+      integer :: l, channel, ec, i, j, ia, ib, bra, ket
+      integer(8) :: idx
+      real(4), allocatable :: block(:,:)
+
+      associate(x => this%tiles(u), y => this%tiles(w))
+        if(maxval(x%row) < minval(y%row)) return
+        do l = first, last
+          if(.not.allocated(t(u,l)%x) .or. .not.allocated(t(w,l)%x)) cycle
+          if(.not.allocated(block)) then
+            allocate(block(size(x%row),size(y%row)))
+            block = 0.0
+          end if
+          channel = this%JacobiChannel(l)
+          ec = 2*this%Ncm(l) + this%Lcm(l)
+          ia = jpt(channel)%start(x%energy-ec)
+          ib = jpt(channel)%start(y%energy-ec)
+          call contract_pair(t(u,l)%x, t(w,l)%x, vjac%MatCh(channel,channel)%m, ia, ib, &
+              & 6.0, block, 1, 1, scratch)
+        end do
+        if(.not.allocated(block)) return
+        do i = 1, size(x%row)
+          bra = x%row(i)
+          idx = int(bra,8)*(bra-1)/2
+          do j = 1, size(y%row)
+            ket = y%row(j)
+            if(ket <= bra) result(idx+ket) = result(idx+ket) + block(i,j)
+          end do
+        end do
+      end associate
+    end subroutine accumulate_pair
+  end subroutine contract_no2b
+#endif
+
+  subroutine store_couplings(this, jac, Nmax, scalar_only)
+    class(MACRO_ADD_SUFX(TransJac2LabChanIsospinNO2B)), intent(inout) :: this
+    logical, optional, intent(in) :: scalar_only
     type(ThreeBodyJacIsoSpace), intent(in) :: jac
     integer, intent(in) :: Nmax
     integer :: ch, n_phys, n_orth, i, j, N
     type(DMat) :: cfp
 
-    call Lls%init(0,2*Nmax,.false., 0,2*Nmax,.false., 0,2,.false.)
+    call Lls%init(0,2*Nmax,.false., 0,2*Nmax,.false., 0,2,.false., jsum_dmax=2*Nmax+2)
     call e3o3%init(0,2*Nmax+2,.false., 0,2*Nmax,.false., 1,2*Nmax+1,.true., &
-      &         j12dmin_in=0, j12dmax_in=2*Nmax+2, j23dmin_in=1, j23dmax_in=2*Nmax+3)
+      &         j12dmin_in=0, j12dmax_in=2*Nmax+2, j23dmin_in=1, j23dmax_in=2*Nmax+3, jsum_dmax=2*Nmax+3)
     call e2o4%init(0,2*Nmax,.false.,1,2*Nmax+1,.true., 0,2*Nmax+2,.false., &
-      &         j12dmin_in=1, j12dmax_in=2*Nmax+3, j23dmin_in=1, j23dmax_in=2*Nmax+3)
-    call ls2j_2%init(0,2*Nmax,.false., 1,1,.true., 0,2*Nmax,.false., 1,1,.true.)
+      &         j12dmin_in=1, j12dmax_in=2*Nmax+3, j23dmin_in=1, j23dmax_in=2*Nmax+3, jsum_dmax=2*Nmax+3)
+    call ls2j_2%init(0,2*Nmax,.false., 1,1,.true., 0,2*Nmax,.false., 1,1,.true., jsum_dmax=2*Nmax+2)
     call tmbk_1%init(Nmax, 1.d0)
     call tmbk_2%init(Nmax, 2.d0)
     allocate(jpt( jac%GetNumberChannels() ))
+#ifdef single_precision
+    ! Tensor bra and ket may have distinct channel layouts. Keep their
+    ! original dense interface, including the full CFP table.
+    this%scalar_blocks = .false.
+    if(present(scalar_only)) this%scalar_blocks = scalar_only
+    if(this%scalar_blocks) then
+      do ch = 1, jac%GetNumberChannels()
+        associate(channel => jac%jpt(ch))
+          n = min(Nmax,channel%GetNmax())
+          allocate(jpt(ch)%shell(0:n), jpt(ch)%start(0:n+1))
+          call shell_offsets(channel, n, jpt(ch)%start)
+          do i = 0, n
+            if(channel%cfp(i)%GetNumberAStates() == 0) cycle
+            jpt(ch)%shell(i)%x = real(transpose(channel%cfp(i)%m))
+          end do
+        end associate
+      end do
+      return
+    end if
+#endif
     do ch = 1, jac%GetNumberChannels()
       n_phys = 0
       n_orth = 0

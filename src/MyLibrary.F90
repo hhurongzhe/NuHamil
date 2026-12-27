@@ -40,6 +40,11 @@ module MyLibrary
   real(8), private, allocatable  :: dtrinomial(:,:,:)
   real(8), private, allocatable  :: dbinomial(:,:), triangle_c(:,:,:)
 
+  ! Memoize only internal Racah sums. Tags include all arguments.
+  integer, parameter, private :: slots=65536
+  integer(8),save,private :: tag6(0:slots-1)=-1
+  real(8),save,private :: val6(0:slots-1),cg0(0:32,0:32,0:32)=huge(1.d0)
+  !$omp threadprivate(tag6,val6,cg0)
   private :: dtrinomial_func
   private :: triangle
   private :: dbinomial_func
@@ -366,7 +371,7 @@ contains
     integer, intent(in) :: nl, ll, nr, lr, n1, l1, n2, l2, lm
     real(8), intent(in) :: d
     integer :: ee, er, e1, e2, m, ed, eb, ec, ea, ld, lb, lc, la
-    real(8) :: t, s
+    real(8) :: t, s, gd, gc
 
     r = 0.d0
     if(.not. allocated(dtrinomial) ) then
@@ -391,19 +396,25 @@ contains
       ec = e2 - ed
       ea = e1 - er + ed
 
+      if(ea<0)then
+        s=s*(-d)
+        cycle
+      end if
       do ld = ed, 0, -2
-        do lb = eb, 0, -2
+        do lb = min(eb,ld+lr), abs(ld-lr), -2
           if(triag(ld,lb,lr)) cycle
-          do lc = ec, 0, -2
+          gd=g(er,lr,eb,lb,ed,ld)
+          do lc = min(ec,ld+l2), abs(ld-l2), -2
             if(triag(ld,lc,l2)) cycle
-            do la = ea, 0, -2
+            gc=g(e2,l2,ec,lc,ed,ld)
+            do la = min(ea,lb+l1,lc+ll),max(abs(lb-l1),abs(lc-ll)),-2
               if(triag(la,lb,l1)) cycle
               if(triag(la,ll,lc)) cycle
 
               r = r + s * t * &
                   & ninej(2*la, 2*lb, 2*l1, 2*lc, 2*ld, 2*l2, 2*ll, 2*lr, 2*lm) * &
-                  & g(e1, l1, ea, la, eb, lb) * g(e2, l2, ec, lc, ed, ld) * &
-                  & g(ee, ll, ea, la, ec, lc) * g(er, lr, eb, lb, ed, ld)
+                  & g(e1, l1, ea, la, eb, lb) * gc * &
+                  & g(ee, ll, ea, la, ec, lc) * gd
 
             end do
           end do
@@ -417,7 +428,17 @@ contains
       real(8) :: r
       integer, intent(in) :: e1, l1, ea, la, eb, lb
 
-      r = cg_coef(2*la, 0, 2*lb, 0, 2*l1, 0) * dsqrt((2*la + 1) * (2*lb + 1) * &
+      real(8) :: coef
+      if(max(la,lb,l1)<=32) then
+        coef=cg0(la,lb,l1)
+        if(coef==huge(1.d0)) then
+          coef=cg_coef(2*la,0,2*lb,0,2*l1,0)
+          cg0(la,lb,l1)=coef
+        end if
+      else
+        coef=cg_coef(2*la,0,2*lb,0,2*l1,0)
+      end if
+      r = coef * dsqrt((2*la + 1) * (2*lb + 1) * &
           & dtrinomial(e1 - l1, ea - la, eb - lb) * &
           & dtrinomial(e1 + l1 + 1, ea + la + 1, eb + lb + 1))
 
@@ -493,7 +514,30 @@ contains
 
     end function cg_coef
 
-    function sixj(j1, j2, j3, l1, l2, l3) result(s)
+    function sixj(j1,j2,j3,l1,l2,l3) result(s)
+      integer,intent(in):: j1,j2,j3,l1,l2,l3
+      integer(8):: key
+      integer:: h
+      real(8):: s
+      ! Only even doubled arguments occur here. Base 256 is injective up to 255.
+      if(max(j1,j2,j3,l1,l2,l3)>255)then
+        s=raw6(j1,j2,j3,l1,l2,l3)
+        return
+      end if
+      key=j1+256_8*(j2+256_8*(j3+256_8*(l1+256_8*(l2+256_8*l3))))
+      h=int(ibits(key*30103_8,23,16))
+      h=ieor(h,int(ibits(key*9719_8,10,16)))
+      h=ieor(h,int(ibits(key*257_8,38,16)))
+      if(tag6(h)==key)then
+        s=val6(h)
+      else
+        s=raw6(j1,j2,j3,l1,l2,l3)
+        tag6(h)=key
+        val6(h)=s
+      end if
+    end function sixj
+
+    function raw6(j1, j2, j3, l1, l2, l3) result(s)
       !
       !  6j coefficient
       !
@@ -549,7 +593,7 @@ contains
       ! s = s * delta1 * delta2 * delta3 / deltas
       s = s * d
 
-    end function sixj
+    end function raw6
 
     function ninej(j11, j12, j13, j21, j22, j23, j31, j32, j33) result(s)
       !

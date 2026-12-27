@@ -3,6 +3,7 @@
 !
 module ThreeBodyNO2BIsospinSingle
   use omp_lib
+  use half_precision_floating_points, only: my_real16, assignment(=)
   use ClassSys
   use MyLibrary, only: gzip_open, gzip_writeline, gzip_close, gzip_readline
   use Profiler, only: timer

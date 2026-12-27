@@ -436,7 +436,7 @@ contains
     integer :: chbra, chket
     do chbra = 1, this%ms%Nalpha
       do chket = 1, this%ms%Nalpha
-        deallocate(this%ch(chbra,chket)%v)
+        if(allocated(this%ch(chbra,chket)%v))deallocate(this%ch(chbra,chket)%v)
         this%ch(chbra,chket)%pq => null()
         this%ch(chbra,chket)%ch_bra => null()
         this%ch(chbra,chket)%ch_ket => null()
@@ -457,8 +457,11 @@ contains
         this%ch(chbra, chket)%pq => ms%pq
         this%ch(chbra, chket)%ch_bra => ms%alpha(chbra)
         this%ch(chbra, chket)%ch_ket => ms%alpha(chket)
+        if(chket>chbra)then
+          this%ch(chbra,chket)%zero=.true.
+          cycle
+        end if
         allocate(this%ch(chbra,chket)%v(ms%Npq, ms%Npq))
-        this%ch(chbra,chket)%v(:,:) = 0._dp
         this%ch(chbra,chket)%zero=.false.
       end do
     end do
@@ -628,48 +631,58 @@ contains
     ndim(5) = vmom%ms%Nq
     ndim(6) = vmom%ms%Nalpha_file
 
-    allocate(v_in(ndim(1), ndim(2), ndim(3), ndim(4), ndim(5), ndim(6)))
-    v_in = 0.0
-    call h5fopen_f(fn, h5f_acc_rdonly_f, hfile, error)
-    call h5dopen_f(hfile, dname, hd, error)
-    call h5dread_f(hd, h5t_native_real, v_in, ndim, error)
-    !$omp parallel
-    !$omp do private(chbra, iq_bra, ip_bra, ipq_bra,&
-    !$omp &          chket, iq_ket, ip_ket, ipq_ket, v)
-    do chbra = 1, vmom%ms%Nalpha
-      do iq_bra = 1, vmom%ms%Nq
-        do ip_bra = 1, vmom%ms%Np
-          ipq_bra = vmom%ms%ipiq2ipq(ip_bra,iq_bra)
-
-          do chket = 1, vmom%ms%Nalpha
-            do iq_ket = 1, vmom%ms%Nq
-              do ip_ket = 1, vmom%ms%Np
-                ipq_ket = vmom%ms%ipiq2ipq(ip_ket,iq_ket)
-
-                v = dble(v_in(ip_ket, iq_ket, chket, ip_bra, iq_bra, chbra))
-                vmom%ch(chbra,chket)%v(ipq_bra, ipq_ket) = v
+    block
+      integer(hid_t) fs,ms
+      integer(hsize_t) start(6),count(6)
+      integer first,nb,ib,slab
+      real(dp) vmax
+      ! The HO transform consumes only chket<=chbra.
+      slab=min(4,vmom%ms%Nalpha)
+      if(slab<1)return
+      allocate(v_in(ndim(1),ndim(2),ndim(3),ndim(4),ndim(5),slab))
+      call h5fopen_f(fn,h5f_acc_rdonly_f,hfile,error)
+      if (error < 0) error stop 'Hebeler matrix: HDF5 open failed'
+      call h5dopen_f(hfile,dname,hd,error)
+      if (error < 0) error stop 'Hebeler matrix: dataset open failed'
+      call h5dget_space_f(hd,fs,error)
+      if (error < 0) error stop 'Hebeler matrix: space failed'
+      do first=1,vmom%ms%Nalpha,slab
+        nb=min(slab,vmom%ms%Nalpha-first+1)
+        start=0;start(6)=first-1
+        count=ndim;count(6)=nb
+        call h5sselect_hyperslab_f(fs,H5S_SELECT_SET_F,start,count,error)
+        if (error < 0) error stop 'Hebeler matrix: selection failed'
+        call h5screate_simple_f(6,count,ms,error)
+        if (error < 0) error stop 'Hebeler matrix: memory space failed'
+        call h5dread_f(hd,h5t_native_real,v_in,count,error,mem_space_id=ms,file_space_id=fs)
+        if (error < 0) error stop 'Hebeler matrix: read failed'
+        call h5sclose_f(ms,error)
+        !$omp parallel do collapse(2) schedule(dynamic) private(chbra,iq_bra,ip_bra,ipq_bra,iq_ket,ip_ket,ipq_ket,v,vmax)
+        do ib=1,nb
+          do chket=1,first+nb-1
+            chbra=first+ib-1
+            if(chket>chbra)cycle
+            vmax=0
+            do ip_bra=1,vmom%ms%Np
+              do ip_ket=1,vmom%ms%Np
+                do iq_ket=1,vmom%ms%Nq
+                  ipq_ket=vmom%ms%ipiq2ipq(ip_ket,iq_ket)
+                  do iq_bra=1,vmom%ms%Nq
+                    ipq_bra=vmom%ms%ipiq2ipq(ip_bra,iq_bra)
+                    v=dble(v_in(ip_ket,iq_ket,chket,ip_bra,iq_bra,ib))
+                    vmom%ch(chbra,chket)%v(ipq_bra,ipq_ket)=v
+                    vmax=max(vmax,abs(v))
+                  end do
+                end do
               end do
             end do
+            vmom%ch(chbra,chket)%zero=vmax<1.d-16
           end do
-
         end do
+        !$omp end parallel do
       end do
-    end do
-    !$omp end do
-    !$omp end parallel
-
-    !$omp parallel
-    !$omp do private(chbra, chket)
-    do chbra = 1, vmom%ms%Nalpha
-      do chket = 1, vmom%ms%Nalpha
-        if(maxval(abs(vmom%ch(chbra,chket)%v) ) < 1.d-16) then
-          vmom%ch(chbra,chket)%zero = .true.
-        end if
-      end do
-    end do
-    !$omp end do
-    !$omp end parallel
-
+      call h5sclose_f(fs,error)
+    end block
     call h5dclose_f(hd, error)
     call h5fclose_f(hfile, error)
     deallocate(v_in)
@@ -1162,7 +1175,7 @@ contains
     integer, intent(in) :: iunit
     integer :: chbra, chket
     do chbra = 1, this%ms%Nalpha
-      do chket = 1, this%ms%Nalpha
+      do chket = 1, chbra
         write(iunit,"(a,2i4)") "Channel: ", chbra, chket
         call this%ch(chbra,chket)%PrintMomMat(iunit)
       end do

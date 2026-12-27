@@ -144,21 +144,22 @@ contains
     type(MACRO_ADD_SUFX(TransJac2LabChanIsospinMon)), intent(in), target :: jac2lab
     type(MonThreeBodyLabIsoChan), pointer :: lab
     type(ThreeBodyJacOpIso), intent(in), target :: vjac
+    integer :: nl, ch, trans_index, bra, ket
+#ifdef single_precision
+    real(4), allocatable :: v3(:,:), part(:,:,:)
+    integer :: first, last, slot, nt, batch
+#else
     type(MACRO_ADD_SUFX(TCoefs)), pointer :: tcoef
-    integer :: nl, ch, nj, trans_index, bra, ket, J
-#if defined(single_precision) || defined(half_precision)
-    real(4), allocatable :: v3(:,:)
-    real(4), allocatable :: work(:,:)
+    integer :: nj, J
+    real(8), pointer :: vv(:,:)
+#ifdef half_precision
+    real(4), allocatable :: v3(:,:), work(:,:), t(:,:)
     real(4) :: fac
 #else
-    real(8), allocatable :: v3(:,:)
-    real(8), allocatable :: work(:,:)
+    real(8), allocatable :: v3(:,:), work(:,:)
     real(8) :: fac
 #endif
-#if defined(half_precision)
-    real(4), allocatable :: t(:,:)
 #endif
-    real(8), pointer :: vv(:,:)
     real(8) :: ti
     integer(8) :: n1d
     type(sys) :: s
@@ -172,6 +173,35 @@ contains
     v3 = 0.d0
 #endif
     ti = omp_get_wtime()
+#ifdef single_precision
+    ! Schedule independent subchannels dynamically, then sum in the original
+    ! order. At most two contributions per worker are buffered at a time.
+    nt = jac2lab%workers
+    batch = min(2*nt, max(1,jac2lab%GetNumberChannels()))
+    ! Keep at most 256 MiB of partial sums, or one contribution if larger.
+    batch = min(batch, max(1,int((64_8*1024*1024)/(int(nl,8)*nl))))
+    nt = min(nt,batch)
+    allocate(part(nl,nl,batch))
+    !$omp parallel num_threads(nt) private(first,last,slot,trans_index,ch)
+    do first = 1, jac2lab%GetNumberChannels(), batch
+      last = min(first+batch-1, jac2lab%GetNumberChannels())
+      !$omp do schedule(dynamic)
+      do trans_index = first, last
+        ch = jac2lab%GetJacobiIndex(trans_index)
+        call jac2lab%contract_block(trans_index, vjac%MatCh(ch,ch)%m, part(:,:,trans_index-first+1))
+      end do
+      !$omp end do
+      !$omp do
+      do slot = 1, nl
+        do trans_index = 1, last-first+1
+          v3(:,slot) = v3(:,slot) + part(:,slot,trans_index)
+        end do
+      end do
+      !$omp end do
+    end do
+    !$omp end parallel
+    deallocate(part)
+#else
     do trans_index = 1, jac2lab%GetNumberChannels()
       ch = jac2lab%GetJacobiIndex(trans_index)
       J = jac2lab%GetJ(trans_index)
@@ -186,10 +216,6 @@ contains
       call sgemm( 'n','n',nl,nj,nj,1.0,t,nl,real(vv),nj,0.0,work,nl )
       call sgemm( 'n','t',nl,nl,nj, fac,work,nl,t,nl,1.0,v3,nl )
       deallocate(t)
-#elif defined(single_precision)
-      fac = 6.0 * real(J+1)
-      call sgemm( 'n','n',nl,nj,nj,1.0,tcoef%mat,nl,real(vv),nj,0.0,work,nl )
-      call sgemm( 'n','t',nl,nl,nj, fac,work,nl,tcoef%mat,nl,1.0,v3,nl )
 #else
       fac = 6.d0 * dble(J+1)
       call dgemm( 'n','n',nl,nj,nj,1.d0,tcoef%mat,nl,vv,nj,0.d0,work,nl )
@@ -197,13 +223,18 @@ contains
 #endif
       deallocate(work)
     end do
+#endif
 
     !$omp parallel
     !$omp do private(bra,ket,n1d)
     do bra = 1, lab%GetNumberStates()
       do ket = 1, bra
         n1d = idx1d(bra,ket)
+#ifdef single_precision
+        this%v(n1d) = v3(jac2lab%row(bra),jac2lab%row(ket))
+#else
         this%v(n1d) = v3(bra,ket)
+#endif
       end do
     end do
     !$omp end do
@@ -472,7 +503,6 @@ contains
     integer :: t12, t45, nrest, cnt
     integer :: numbf = 10000000, cntbf
     integer(8) :: total_num
-    integer :: wunit=25
 #if defined(single_precision) || defined(half_precision)
     real(4), allocatable :: v_buffer(:)
     real(4) :: v123
@@ -563,7 +593,6 @@ contains
                           write(buffer,'(10f16.8)') v_buffer(10*(cnt-1)+1:10*cnt)
                           err = gzip_writeline(fp, trim(buffer), len_trim(buffer))
                         end do
-                        write(wunit,'(10f16.8)') v_buffer(:)
                         cntbf = 0
                       end if
                     end do

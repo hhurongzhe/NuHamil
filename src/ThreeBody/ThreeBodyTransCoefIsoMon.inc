@@ -16,6 +16,11 @@
     integer, private :: Jmax = -1
     integer, private :: J12max = -1
     integer, private :: NumberChannels = 0
+#ifdef single_precision
+    integer :: workers = 1
+    integer, allocatable :: row(:)
+    integer, private, allocatable :: first(:), labqn(:,:)
+#endif
   contains
     procedure :: InitTransJac2LabChannelIsospinMon
     procedure :: FinTransJac2LabChannelIsospinMon
@@ -38,6 +43,9 @@
     procedure :: GetP3
     procedure :: GetNmax
     procedure :: GetMemory
+#ifdef single_precision
+    procedure :: contract_block
+#endif
     procedure :: store_couplings
     procedure :: release_couplings
     generic :: init => InitTransJac2LabChannelIsospinMon
@@ -45,7 +53,9 @@
   end type MACRO_ADD_SUFX(TransJac2LabChanIsospinMon)
 
   type, private :: cfp_channel
-#if defined(single_precision) || defined(half_precision)
+#ifdef single_precision
+    type(matrix32), allocatable :: shell(:)
+#elif defined(half_precision)
     real(4), allocatable :: cfp(:,:)
 #elif defined(double_precision)
     real(8), allocatable :: cfp(:,:)
@@ -62,11 +72,18 @@ contains
   function GetMemory(this) result(memory)
     class(MACRO_ADD_SUFX(TransJac2LabChanIsospinMon)), intent(in) :: this
     real(8) :: memory
+#ifdef single_precision
+    ! Persistent channel data only. Each worker builds its own active T blocks.
+    memory = 0.d0
+    if(allocated(this%row)) memory = 4.d0 * dble(size(this%row) + size(this%first) + &
+        & size(this%labqn) + size(this%Indices)) / 1024.d0**3
+#else
     integer :: ch
     memory = 0.d0
     do ch = 1, this%GetNumberChannels()
       memory = memory + this%Chan(ch)%GetMemory()
     end do
+#endif
   end function GetMemory
 
   function GetJacobiIndex(this, i) result(idx)
@@ -132,7 +149,15 @@ contains
     class(MACRO_ADD_SUFX(TransJac2LabChanIsospinMon)), intent(in) :: this
     integer, intent(in) :: index_jacobi, Ncm, Lcm, J12, J
     integer :: idx
+#ifdef single_precision
+    ! The transform traverses Indices directly. Avoid a large rank-five table.
+    do idx = 1, this%GetNumberChannels()
+      if(all(this%Indices(:,idx) == [index_jacobi,Ncm,Lcm,J12,J])) return
+    end do
+    idx = 0
+#else
     idx = this%JacNLJJ2Index(index_jacobi, Ncm, Lcm, J12, J)
+#endif
   end function GetIndex
 
   function GetParity(this) result(p)
@@ -185,13 +210,16 @@ contains
 
   subroutine FinTransJac2LabChannelIsospinMon(this)
     class(MACRO_ADD_SUFX(TransJac2LabChanIsospinMon)), intent(inout) :: this
+#ifdef single_precision
+    deallocate(this%first, this%row, this%labqn)
+#else
     integer :: ch
     do ch = 1, this%GetNumberChannels()
       call this%Chan(ch)%fin()
     end do
     deallocate(this%JacNLJJ2Index)
-    if(this%GetNumberChannels()==0) return
     deallocate(this%Chan)
+#endif
     deallocate(this%Indices)
   end subroutine FinTransJac2LabChannelIsospinMon
 
@@ -201,8 +229,11 @@ contains
     type(MonThreeBodyLabIsoChan), intent(in), target :: ChLab
     type(ThreeBodyJacIsoSpace), intent(in), target :: SpJac
     integer, intent(in) :: e3max, n_threads_tcoef
-    integer :: NChans(3), NChan, ch
+    integer :: NChans(3), NChan
+#ifndef single_precision
+    integer :: ch
     type(MACRO_ADD_SUFX(TCoefs)), pointer :: tcoef
+#endif
     type(sys) :: s
     real(8) :: time
 
@@ -215,13 +246,19 @@ contains
     this%NumberChannels = NChan
     this%J12max = NChans(2)
     this%Jmax = NChans(3)
+#ifdef single_precision
+    this%workers = max(1, min(n_threads_tcoef, NChan))
+    call group_lab(this)
+#else
     allocate(this%JacNLJJ2Index(this%SpJac%GetNumberChannels(), &
         & 0:this%Nmax/2, 0:this%Nmax, 0:this%J12max, this%Jmax))
     allocate(this%Chan(NChan))
+#endif
     allocate(this%Indices(5,NChan))
     call set_transjac2lab_indices(this)
     call timer%add(s%str("T coefficient, set indices"), omp_get_wtime()-time)
 
+#ifndef single_precision
     do ch = 1, this%GetNumberChannels()
       tcoef => this%Chan(ch)
       tcoef%NumberLabStates = ChLab%GetNumberStates()
@@ -232,7 +269,7 @@ contains
       tcoef%NASJacCMIndex(:) = 0
       tcoef%ASJacCMIndex(:) = 0
       tcoef%LabIndex(:) = 0
-#if defined(single_precision) || defined(half_precision)
+#if defined(half_precision)
       tcoef%mat = 0.0
 #elif defined(double_precision)
       tcoef%mat = 0.d0
@@ -246,12 +283,93 @@ contains
     if(test_mem) write(*,"(a,f12.6,a)") "Memory for tcoef(AS):  ", this%GetMemory(), " GB"
     if(this%GetMemory() > 50.d0) &
         & write(*,"(a,f12.6,a)") "Warning, may be using too much memory for tcoef(AS):  ", this%GetMemory(), " GB"
+#endif
   end subroutine InitTransJac2LabChannelIsospinMon
 
+#ifdef single_precision
+  ! A monopole channel fixes the orbital and spin labels. Within each energy
+  ! shell only the radial quantum numbers and the pair isospin can vary.
+  subroutine group_lab(this)
+    class(MACRO_ADD_SUFX(TransJac2LabChanIsospinMon)), intent(inout) :: this
+    type(SingleParticleOrbitIsospin), pointer :: oa, ob, oc
+    integer :: i, nl, abcte(5)
+
+    nl = this%ChLab%GetNumberStates()
+    allocate(this%labqn(10,nl))
+    do i = 1, nl
+      abcte = this%ChLab%GetABCTE(i)
+      oa => this%ChLab%sps%GetOrbit(abcte(1))
+      ob => this%ChLab%sps%GetOrbit(abcte(2))
+      oc => this%ChLab%sps%GetOrbit(abcte(3))
+      this%labqn(:,i) = [oa%n, oa%l, oa%j, ob%n, ob%l, ob%j, oc%n, oc%l, oc%j, abcte(4)]
+    end do
+    call group_lab_rows(this%labqn, this%Nmax, this%first, this%row)
+  end subroutine group_lab
+
+  ! One (Jacobi channel, Ncm, Lcm, Jab, J) contribution in energy order.
+  subroutine contract_block(this, k, v, out)
+    class(MACRO_ADD_SUFX(TransJac2LabChanIsospinMon)), intent(in) :: this
+    integer, intent(in) :: k
+    real(8), intent(in) :: v(:,:)
+    real(4), contiguous, intent(out) :: out(:,:)
+    type(ThreeBodyJacIsoChan), pointer :: jac
+    type(NonAntisymmetrizedIsoQNs3), pointer :: nas
+    type(matrix32), allocatable :: t(:)
+    type(ShellWorkspace) :: work
+    real(4), allocatable :: raw(:,:)
+    integer :: ch, ncm, lcm, jab, j, jr, ec, top, n, b, lo, m, na, nn, i
+    integer :: start(0:this%Nmax+1), r, c
+
+    ch = this%GetJacobiIndex(k)
+    ncm = this%GetNcm(k)
+    lcm = this%GetLcm(k)
+    jab = this%GetJ12(k)
+    j = this%GetJ(k)
+    jac => this%SpJac%GetChannel(ch)
+    jr = jac%GetJ()
+    ec = 2*ncm + lcm
+    top = min(this%Nmax-ec, jac%GetNmax())
+    allocate(t(0:top))
+    call shell_offsets(jac, top, start)
+
+    ! T is nonzero only for E_lab = N + E_cm. Compute each radial column
+    ! together, then project with the CFP block belonging to this N.
+    do n = 0, top
+      na = start(n+1) - start(n)
+      lo = this%first(ec+n)
+      m = this%first(ec+n+1) - lo
+      if(na == 0 .or. m == 0) cycle
+      nn = jac%cfp(n)%GetNumberNAStates()
+      allocate(raw(m,nn), t(n)%x(m,na))
+      do i = 1, nn
+        nas => jac%GetNAS(n,i)
+        call radial_column(this%labqn(:,lo:lo+m-1), m, raw(:,i), jab, ncm, lcm, &
+            & nas%GetN12(), nas%GetL12(), nas%GetS12(), nas%GetJ12(), nas%GetT12(), &
+            & nas%GetN3(), nas%GetL3(), nas%GetJ3(), jr, j, Lls, e3o3, e2o4, ls2j_2, &
+            & tmbk_1, tmbk_2, monopole=.true.)
+      end do
+      call sgemm('N','N',m,na,nn,1.0,raw,m,jpt(ch)%shell(n)%x,nn,0.0,t(n)%x,m)
+      deallocate(raw)
+    end do
+
+    ! V couples different shells. Keep both orientations since the final
+    ! packed triangle follows the original lab order, not the shell order.
+    out = 0.0
+    do b = 0, top
+      if(.not.allocated(t(b)%x)) cycle
+      c = this%first(ec+b)
+      do n = 0, top
+        if(.not.allocated(t(n)%x)) cycle
+        r = this%first(ec+n)
+        call contract_pair(t(n)%x, t(b)%x, v, start(n), start(b), 6.0*real(j+1), out, r, c, work)
+      end do
+    end do
+  end subroutine contract_block
+#else
   subroutine set_tcoef(this, n_threads_tcoef)
     type(MACRO_ADD_SUFX(TransJac2LabChanIsospinMon)), intent(inout) :: this
     integer, intent(in) :: n_threads_tcoef
-#if defined(single_precision) || defined(half_precision)
+#if defined(half_precision)
     real(4), allocatable, save :: NASLab(:,:)
 #elif defined(double_precision)
     real(8), allocatable, save :: NASLab(:,:)
@@ -278,7 +396,7 @@ contains
     !$omp &  idx_lab, ABCTE, oa, ob, oc, tcoef, m1, m2, m3) schedule(dynamic)
     do idx_channel = 1, this%GetNumberChannels()
       allocate(NASLab( this%Chan(idx_channel)%GetNumberLabStates(), this%Chan(idx_channel)%GetNumberNASJacCMStates()))
-#if defined(single_precision) || defined(half_precision)
+#if defined(half_precision)
       NASLab(:,:) = 0.0
 #elif defined(double_precision)
       NASLab(:,:) = 0.d0
@@ -306,7 +424,7 @@ contains
               & Ncm, Lcm, nas%GetN12(), nas%GetL12(), nas%GetS12(), nas%GetJ12(), nas%GetT12(), &
               & nas%GetN3(), nas%GetL3(), nas%GetJ3(), Jr, JJ)
 
-#if defined(single_precision) || defined(half_precision)
+#if defined(half_precision)
           NASLab(idx_lab,idx_jacobi) = real(tcoef)
 #else
           NASLab(idx_lab,idx_jacobi) = tcoef
@@ -324,8 +442,6 @@ contains
       call sgemm('n','n',m1,m3,m2,1.0,NASLab,m1,jpt(ichJac)%cfp(:m2,:m3),m2,0.0,work,m1)
       this%Chan(idx_channel)%mat = work
       deallocate(work)
-#elif defined(single_precision)
-      call sgemm('n','n',m1,m3,m2,1.0,NASLab,m1,jpt(ichJac)%cfp(:m2,:m3),m2,0.0,this%Chan(idx_channel)%mat,m1)
 #elif defined(double_precision)
       call dgemm('n','n',m1,m3,m2,1.d0,NASLab,m1,jpt(ichJac)%cfp(:m2,:m3),m2,0.d0,this%Chan(idx_channel)%mat,m1)
 #endif
@@ -398,6 +514,7 @@ contains
           & (-1.d0)**(s12+l12+1+j12+lc+l3+(jc+J)/2)
     end function func_tcoef
   end subroutine set_tcoef
+#endif
 
   function count_channels(this) result(r)
     use MyLibrary, only: triag
@@ -479,10 +596,12 @@ contains
               end do
               if(n_jac_as_nmax == 0 .or. n_jac_nas_nmax == 0) cycle
               NChan = NChan + 1
-              this%JacNLJJ2Index(ichJac, Ncm, Lcm, J12, J) = NChan
               this%Indices(:,Nchan) = [ichJac,Ncm,Lcm,J12,J]
+#ifndef single_precision
+              this%JacNLJJ2Index(ichJac, Ncm, Lcm, J12, J) = NChan
               this%Chan(NChan )%NumberASJacCMStates = n_jac_as_nmax
               this%Chan(NChan )%NumberNASJacCMStates= n_jac_nas_nmax
+#endif
             end do
           end do
         end do
@@ -495,19 +614,33 @@ contains
     class(MACRO_ADD_SUFX(TransJac2LabChanIsospinMon)), intent(in) :: this
     type(ThreeBodyJacIsoSpace), intent(in) :: jac
     integer, intent(in) :: Nmax
-    integer :: ch, n_phys, n_orth, i, j, N
+    integer :: ch, N
+#ifndef single_precision
+    integer :: n_phys, n_orth, i, j
     type(DMat) :: cfp
+#endif
 
-    call Lls%init(0,2*Nmax,.false., 0,2*Nmax,.false., 0,2,.false.)
+    ! The orbital momenta share one HO energy budget. Bound the sum of
+    ! the external 2*j values before evaluating any Wigner symbols.
+    ! Lls and ls2j_2 add at most spin 1; e3o3 and e2o4 add at most 3/2.
+    call Lls%init(0,2*Nmax,.false., 0,2*Nmax,.false., 0,2,.false., jsum_dmax=2*Nmax+2)
     call e3o3%init(0,2*Nmax+2,.false., 0,2*Nmax,.false., 1,2*Nmax+1,.true., &
-      &         j12dmin_in=0, j12dmax_in=2*Nmax+2, j23dmin_in=1, j23dmax_in=2*Nmax+3)
+      &         j12dmin_in=0, j12dmax_in=2*Nmax+2, j23dmin_in=1, j23dmax_in=2*Nmax+3, jsum_dmax=2*Nmax+3)
     call e2o4%init(0,2*Nmax,.false.,1,2*Nmax+1,.true., 0,2*Nmax+2,.false., &
-      &         j12dmin_in=1, j12dmax_in=2*Nmax+3, j23dmin_in=1, j23dmax_in=2*Nmax+3)
-    call ls2j_2%init(0,2*Nmax,.false., 1,1,.true., 0,2*Nmax,.false., 1,1,.true.)
+      &         j12dmin_in=1, j12dmax_in=2*Nmax+3, j23dmin_in=1, j23dmax_in=2*Nmax+3, jsum_dmax=2*Nmax+3)
+    call ls2j_2%init(0,2*Nmax,.false., 1,1,.true., 0,2*Nmax,.false., 1,1,.true., jsum_dmax=2*Nmax+2)
     call tmbk_1%init(Nmax, 1.d0)
     call tmbk_2%init(Nmax, 2.d0)
     allocate(jpt( jac%GetNumberChannels() ))
     do ch = 1, jac%GetNumberChannels()
+#ifdef single_precision
+      ! The native layout is AS by NAS. Store its transpose once per shell.
+      allocate(jpt(ch)%shell(0:min(Nmax,jac%jpt(ch)%GetNmax())))
+      do N = 0, ubound(jpt(ch)%shell,1)
+        if(jac%jpt(ch)%cfp(N)%GetNumberAStates() == 0) cycle
+        jpt(ch)%shell(N)%x = real(transpose(jac%jpt(ch)%cfp(N)%m))
+      end do
+#else
       n_phys = 0
       n_orth = 0
       do N = 0, min(Nmax,jac%jpt(ch)%GetNmax())
@@ -522,20 +655,17 @@ contains
           jpt(ch)%cfp(j,i) = real(cfp%m(j,i), kind(jpt(ch)%cfp))
         end do
       end do
+#endif
     end do
   end subroutine store_couplings
 
   subroutine release_couplings(this)
     class(MACRO_ADD_SUFX(TransJac2LabChanIsospinMon)), intent(in) :: this
-    integer :: ch
     call tmbk_2%fin()
     call tmbk_1%fin()
     call ls2j_2%fin()
     call Lls%fin()
     call e3o3%fin()
     call e2o4%fin()
-    do ch = 1, size(jpt)
-      if(allocated(jpt(ch)%cfp)) deallocate(jpt(ch)%cfp)
-    end do
     deallocate(jpt)
   end subroutine release_couplings

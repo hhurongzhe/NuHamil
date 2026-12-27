@@ -577,11 +577,13 @@ contains
 
   subroutine InitSixJsStore(this, j1dmin, j1dmax, half_j1, &
         & j2dmin, j2dmax, half_j2, j3dmin, j3dmax, half_j3, &
-        & j12dmin_in, j12dmax_in, j23dmin_in, j23dmax_in, j123dmin_in, j123dmax_in)
+        & j12dmin_in, j12dmax_in, j23dmin_in, j23dmax_in, j123dmin_in, j123dmax_in, jsum_dmax)
     class(SixJsStore), intent(inout) :: this
     integer, intent(in) :: j1dmin, j1dmax, j2dmin, j2dmax, j3dmin, j3dmax
     logical, intent(in) :: half_j1, half_j2, half_j3
     integer, intent(in), optional :: j12dmin_in, j12dmax_in, j23dmin_in, j23dmax_in, j123dmin_in, j123dmax_in
+    ! Optional bound on the sum of the doubled, uncoupled momenta.
+    integer, intent(in), optional :: jsum_dmax
     logical :: half_j12, half_j23, half_j123, half_j231
     integer :: j1min, j1max, j2min, j2max, j3min, j3max
     integer :: j1, j2, j3, j1d, j2d, j3d
@@ -636,6 +638,9 @@ contains
         do j3 = j3min, j3max
           j3d = 2*j3
           if(half_j3) j3d = 2*j3-1
+          if (present(jsum_dmax)) then
+            if (j1d + j2d + j3d > jsum_dmax) cycle
+          end if
           call this%v(j1,j2,j3)%init(j1d,j2d,j3d, &
               & half_j1, half_j3, half_j12,half_j23,&
               & j12dmin_in=j12dmin_in, j12dmax_in=j12dmax_in, &
@@ -678,6 +683,7 @@ contains
   subroutine FinSixJs_intermediate(this)
     class(SixJs_intermediate), intent(inout) :: this
     integer :: j12, j23
+    if (.not. allocated(this%v)) return  ! Outside the optional angular momentum bound.
     do j12 = this%j12min, this%j12max
       do j23 = this%j23min, this%j23max
         call this%v(j12,j23)%fin()
@@ -819,12 +825,14 @@ contains
   subroutine InitNineJsStore(this, j1dmin, j1dmax, half_j1, j2dmin, j2dmax, half_j2, &
         & j3dmin, j3dmax, half_j3, j4dmin, j4dmax, half_j4, &
         & j12dmin_in, j12dmax_in, j34dmin_in, j34dmax_in, &
-        & j13dmin_in, j13dmax_in, j24dmin_in, j24dmax_in, jdmin_in, jdmax_in)
+        & j13dmin_in, j13dmax_in, j24dmin_in, j24dmax_in, jdmin_in, jdmax_in, jsum_dmax)
     class(NineJsStore), intent(inout) :: this
     integer, intent(in) :: j1dmin, j1dmax, j2dmin, j2dmax, j3dmin, j3dmax, j4dmin, j4dmax
     logical, intent(in) :: half_j1, half_j2, half_j3, half_j4
     integer, intent(in), optional :: j12dmin_in, j12dmax_in, j34dmin_in, j34dmax_in
     integer, intent(in), optional :: j13dmin_in, j13dmax_in, j24dmin_in, j24dmax_in, jdmin_in, jdmax_in
+    ! Optional bound on the sum of the doubled, uncoupled momenta.
+    integer, intent(in), optional :: jsum_dmax
     logical :: half_j12, half_j34, half_j13, half_j24, half_j1234, half_j1324
     integer :: j1min, j1max, j2min, j2max, j3min, j3max, j4min, j4max
     integer :: j1d, j2d, j3d, j4d
@@ -890,6 +898,9 @@ contains
           do j4 = j4min, j4max
             j4d = 2*j4
             if(half_j4) j4d = 2*j4-1
+            if (present(jsum_dmax)) then
+              if (j1d + j2d + j3d + j4d > jsum_dmax) cycle
+            end if
             call this%v(j1,j2,j3,j4)%init(j1d,j2d,j3d,j4d, &
                 & half_j12,half_j34,&
                 & j12dmin_in=j12dmin_in, j12dmax_in=j12dmax_in,&
@@ -945,6 +956,7 @@ contains
   subroutine FinNineJs_intermediate(this)
     class(NineJs_intermediate), intent(inout) :: this
     integer :: i1234, i1324
+    if (.not. allocated(this%v)) return  ! Outside the optional angular momentum bound.
     do i1234 = 1, this%imax_1234
       do i1324 = 1, this%imax_1324
         call this%v(i1234,i1324)%fin()

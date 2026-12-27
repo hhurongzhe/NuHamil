@@ -857,25 +857,22 @@ contains
     type(MACRO_ADD_SUFX(TransJac2LabSpaceIsospin)), intent(in) :: jac2lab
     type(ThreeBodyJacOpIso), intent(in) :: opjac
     type(ThreeBodyJacIsoSpace), pointer :: jac
-    type(OrbitsIsospin), pointer :: sps
     type(ThreeBodyLabIsoSpace), pointer :: lab
     integer :: e3max
-    integer :: jtot, ptot, ttot, nch, ich
-    integer :: jrel, prel, ncm, lcm
-    integer, allocatable :: jpnl(:,:)
+    integer :: jtot, ptot, ttot, ich
     integer, allocatable :: jpttemp(:,:)
     integer, allocatable :: slranks(:)
     type(sys) :: s
 #ifdef MPI
     type(ThreeBodyLabIsoChan), pointer :: ChLab
     integer :: ch
-      integer(8) :: n1d, first, rows
+    integer(8) :: n1d, first, rows
+    real(8) :: start
 #endif
     real(8) :: time_ms
 
     jac => opjac%ms
     lab => this%ms
-    sps => this%ms%sps
     e3max = lab%GetE3max()
 #ifndef MPI
     write(*,*)
@@ -885,20 +882,6 @@ contains
     write(*,'("############################################################")')
     write(*,*)
 #endif
-
-    nch = min(e3max + 2, (jac%GetJmax()+1)/2) * 2 * (e3max/2 + 1) * (e3max + 1)
-    allocate( jpnl(4, nch) )
-    ich = 0
-    do lcm = 0, e3max
-      do ncm = 0, e3max / 2
-        do prel = -1, 1, 2
-          do jrel = 1, min(2*e3max + 3, jac%GetJmax()), 2
-            ich = ich + 1
-            jpnl(:, ich) = [jrel, prel, ncm, lcm]
-          end do
-        end do
-      end do
-    end do
 
     allocate(jpttemp(3, (e3max + 2) * 2 * 2))
     ich = 0
@@ -911,8 +894,13 @@ contains
       end do
     end do
 
+#ifdef MPI
+    start = omp_get_wtime()
+#endif
     call parent_child_procedure(TMTransChannel, (e3max+2)*4, slranks, time_ms)
 #ifdef MPI
+    ! The serial dispatcher returns zero instead of measuring the channel loop.
+    if(nprocs == 1) time_ms = omp_get_wtime() - start
     call timer%Add(s%str('TMTransScalarIsospin'),time_ms)
     call mpi_barrier(mpi_comm_world, ierr)
     call mpi_bcast(slranks(1), (e3max+2)*4, mpi_integer, 0, mpi_comm_world, ierr)
@@ -942,140 +930,143 @@ contains
     deallocate(slranks)
   contains
     subroutine TMTransChannel(loop)
-      integer, intent(in) :: loop
-      type r8
 #if defined(half_precision) || defined(single_precision)
-        real(4), allocatable :: v(:,:)
-#elif defined(double_precision)
-        real(8), allocatable :: v(:,:)
+      use ThreeBodyTransformBlocks, only: ShellWorkspace, contract_pair
 #endif
-        logical :: is
-        integer :: jpnl(4)
-      end type r8
-      type(r8), allocatable :: tc(:,:,:,:)
-      type(MACRO_ADD_SUFX(TransJac2LabChannelIsospin)), pointer :: ChJac2Lab
-      type(MACRO_ADD_SUFX(ASJacobiCMQNs)), pointer :: asqns
-      type(MACRO_ADD_SUFX(ThreeBodyLabQNs)), pointer :: labqns
-      integer :: nblock
-      integer :: nlab, njac, iblock, nbc, ichrel, ichlab
-      integer :: ndim, i, m, k
-      integer :: vbra, vket, tcbra, tcket, nabc
+      integer, intent(in) :: loop
+      type :: ShellRows
+        integer :: first = 0, count = 0, offset = 0
+      end type ShellRows
+      type(ShellRows), allocatable :: block(:,:)
+      type(MACRO_ADD_SUFX(TransJac2LabChannelIsospin)), pointer :: tr
+      type(MACRO_ADD_SUFX(ASJacobiCMQNs)), pointer :: as
+      integer, parameter :: tile = 512
+      integer, allocatable :: channel(:), active(:), energy(:), col(:)
+      integer :: ichlab, ichrel, nrel, nch, nactive, nblock, iblock, sub, k
+      integer :: i, j, n, ntiles, it, jt, eb, ek, ib, ik, mb, mk, rb, rk, nb, nk, vb, vk
 #if defined(half_precision) || defined(single_precision)
-      real(4) :: fac
-      real(4), allocatable :: work(:,:), v3(:,:), opjacm(:,:)
-#elif defined(double_precision)
-      real(8) :: fac
-      real(8), allocatable :: work(:,:), v3(:,:)
+      type(ShellWorkspace) :: work
+      real(4), allocatable :: result(:,:)
+#ifdef half_precision
+      real(4), allocatable :: bra(:,:), ket(:,:)
+#endif
+#else
+      real(8), allocatable :: result(:,:), work(:,:)
 #endif
 #ifndef MPI
       real(8) :: ti
       ti = omp_get_wtime()
 #endif
-      nblock = jac2lab%GetNumberBlock()
-      jtot = jpttemp(1, loop)
-      ptot = jpttemp(2, loop)
-      ttot = jpttemp(3, loop)
+      jtot = jpttemp(1,loop)
+      ptot = jpttemp(2,loop)
+      ttot = jpttemp(3,loop)
       ichlab = lab%GetIndex(jtot,ptot,ttot)
       if(ichlab == 0) return
       write(*,'(a, i4, a, i2, a, i2, a, i2, a)') 'myrank=', myrank, ',  :Calculating for J = ', &
           & jtot, '/2,   P = ', ptot, ',   T = ', ttot, '/2'
-      nch = min(e3max + 2, (jac%GetJmax()+1)/2) * 2 * (e3max/2 + 1) * (e3max + 1)
-      ChJac2Lab => jac2lab%GetChannel(ichlab)
-      nlab = ChJac2Lab%GetNumberLabStates()
-      njac = ChJac2Lab%GetNumberASJacCMStates()
-      if(nlab < 1) return
-      if(njac < 1) return
-      allocate(v3(nlab,nlab))
-      allocate(tc(1:2*e3max+3,-1:1,0:e3max/2, 0:e3max))
-      v3(:,:) = 0.d0
-      do iblock = 1, nch, nblock
-        do nbc = 1, min(nblock, nch - iblock + 1)
-          jrel = jpnl(1, iblock+nbc-1)
-          prel = jpnl(2, iblock+nbc-1)
-          ncm  = jpnl(3, iblock+nbc-1)
-          lcm  = jpnl(4, iblock+nbc-1)
-          tc(jrel, prel, ncm, lcm)%is = .false.
-          ichrel = jac%GetIndex(jrel, prel, ttot)
+      tr => jac2lab%GetChannel(ichlab)
+      if(tr%GetNumberLabStates() < 1 .or. tr%GetNumberASJacCMStates() < 1) return
+
+      ! Each (Jrel,Prel,Ncm,Lcm) occupies contiguous AS rows inside N3max(N).
+      ! Keep the original subchannel summation order, skipping empty blocks.
+      nrel = min(e3max+2,(jac%GetJmax()+1)/2)
+      nch = nrel * 2 * (e3max/2+1) * (e3max+1)
+      allocate(block(0:e3max,nch), channel(nch), active(nch))
+      channel = 0
+      ntiles = 0
+      do n = 0, e3max
+        if(.not. allocated(tr%N3max(n)%mat)) cycle
+        ntiles = ntiles + (tr%N3max(n)%GetNumberLabStates()+tile-1)/tile
+        do i = 1, tr%N3max(n)%GetNumberASJacCMStates()
+          as => tr%GetASJacCM(n,i)
+          if(as%i /= 1) cycle
+          ichrel = jac%GetIndex(as%jrel,(-1)**as%E,ttot)
           if(ichrel == 0) cycle
           if(.not. allocated(opjac%MatCh(ichrel,ichrel)%m)) cycle
-          ndim = jac%jpt(ichrel)%GetNumberAStates()
-          allocate(tc(jrel,prel,ncm,lcm)%v(ndim,nlab))
-          tc(jrel, prel, ncm, lcm)%v(:,:) = 0.d0
+          sub = (as%jrel+1)/2 + nrel * ((1+(-1)**as%E)/2 + 2*(as%ncm+(e3max/2+1)*as%lcm))
+          channel(sub) = ichrel
+          block(n,sub)%first = i
+          block(n,sub)%count = jac%jpt(ichrel)%cfp(as%E)%GetNumberAStates()
+          block(n,sub)%offset = jac%jpt(ichrel)%GetASIndex(as%E,1)
         end do
-
-        !$omp parallel
-        !$omp do private(i, asqns, nabc, ichrel, vbra, tcbra, vket, labqns, tcket)
-        do i = 1, njac
-          asqns => ChJac2Lab%GetASJacCM( i )
-          nabc = asqns%Nmax
-          if(nabc > e3max) cycle
-          ichrel = jac%GetIndex(asqns%jrel, (-1)**(asqns%E), ttot)
-          if(ichrel == 0) cycle
-          if(jac%jpt(ichrel)%GetNumberAStates() < 1) cycle
-          vbra = jac%jpt(ichrel)%GetASIndex(asqns%E,asqns%i)
-          !tcbra = jac2lab%jpt(ichlab)%n2jac(i)
-          tcbra = asqns%idx
-          if(.not. allocated(ChJac2Lab%N3max(nabc)%mat)) cycle
-          if(.not. allocated(tc(asqns%jrel, (-1)**asqns%E, asqns%ncm, asqns%lcm)%v) ) cycle
-
-          do vket = 1, nlab
-            labqns => ChJac2Lab%GetLab( vket )
-            if(labqns%Nmax /= nabc) cycle
-            !tcket = jac2lab%jpt(ichlab)%n2lab(vket)
-            tcket = labqns%idx
-            tc(asqns%jrel,(-1)**asqns%E,asqns%ncm,asqns%lcm)%is = .true.
-            tc(asqns%jrel,(-1)**asqns%E,asqns%ncm,asqns%lcm)%v( vbra, vket ) = ChJac2Lab%N3max(nabc)%mat( tcbra, tcket )
-          end do
-        end do
-        !$omp end do
-        !$omp end parallel
-
-        do nbc = 1, min(nblock, nch - iblock + 1)
-          jrel = jpnl(1, iblock+nbc-1)
-          prel = jpnl(2, iblock+nbc-1)
-          ncm  = jpnl(3, iblock+nbc-1)
-          lcm  = jpnl(4, iblock+nbc-1)
-          ichrel = jac%GetIndex(jrel, prel, ttot)
-          if(ichrel == 0) cycle
-          if (.not. allocated(opjac%MatCh(ichrel,ichrel)%m)) cycle
-          if ( .not. tc( jrel, prel, ncm, lcm )%is ) cycle
-          m = size( opjac%MatCh(ichrel,ichrel)%m, 1)
-          k = size( tc(jrel,prel,ncm,lcm)%v, 2)
-          if (m < 1 .or. k < 1) cycle
-#if defined(half_precision) || defined(single_precision)
-          fac = 6.0
-#elif defined(double_precision)
-          fac = 6.d0
-#endif
-          allocate(work(m,k))
-#if defined(half_precision) || defined(single_precision)
-          allocate(opjacm(m,m))
-          opjacm = real(opjac%MatCh(ichrel,ichrel)%m)
-          call sgemm( 'n', 'n', m, k, m, 1.0, opjacm, m, tc(jrel,prel,ncm,lcm)%v, m, 0.0, work, m )
-          call sgemm( 't', 'n', k, k, m, fac, tc(jrel,prel,ncm,lcm)%v, m, work, m, 1.0, v3, k )
-          deallocate(opjacm)
-#elif defined(double_precision)
-          call dgemm( 'n', 'n', m, k, m, 1.d0, opjac%MatCh(ichrel,ichrel)%m, m, tc(jrel,prel,ncm,lcm)%v, m, 0.d0, work, m )
-          call dgemm( 't', 'n', k, k, m, fac, tc(jrel,prel,ncm,lcm)%v, m, work, m, 1.d0, v3, k )
-#endif
-          deallocate(work)
-        end do
-
-        do nbc = 1, min(nblock, nch - iblock + 1)
-          jrel = jpnl(1, iblock+nbc-1)
-          prel = jpnl(2, iblock+nbc-1)
-          ncm  = jpnl(3, iblock+nbc-1)
-          lcm  = jpnl(4, iblock+nbc-1)
-          if(allocated(tc(jrel,prel,ncm,lcm)%v)) then
-            deallocate(tc(jrel,prel,ncm,lcm)%v)
-          end if
-        end do
-
       end do
-      deallocate(tc)
+      nactive = 0
+      do sub = 1, nch
+        if(channel(sub) == 0) cycle
+        nactive = nactive+1
+        active(nactive) = sub
+      end do
+      nblock = max(1,jac2lab%GetNumberBlock())
+      allocate(energy(ntiles),col(ntiles))
+      ntiles = 0
+      do n = e3max, 0, -1
+        if(.not. allocated(tr%N3max(n)%mat)) cycle
+        do i = 1, tr%N3max(n)%GetNumberLabStates(), tile
+          ntiles = ntiles+1
+          energy(ntiles) = n
+          col(ntiles) = i
+        end do
+      end do
 
-      this%MatCh(ichlab,ichlab)%m(:,:) =  v3(:,:)
-      deallocate(v3)
+      ! Each tile owns distinct entries of the output, including off-diagonal
+      ! shell pairs. Convert half inputs locally and round only after the sum.
+      !$omp parallel if(ntiles > 1) private(it,jt,eb,ek,ib,ik,mb,mk,iblock,k,sub,ichrel,rb,rk,nb,nk,vb,vk,i,j,result,work) &
+#ifdef half_precision
+      !$omp & private(bra,ket) &
+#endif
+      !$omp & default(shared)
+      allocate(result(min(tile,tr%GetNumberLabStates()),min(tile,tr%GetNumberLabStates())))
+      !$omp do collapse(2) schedule(dynamic)
+      do jt = 1, ntiles
+        do it = 1, ntiles
+          eb = energy(it)
+          ek = energy(jt)
+          ib = col(it)
+          ik = col(jt)
+          associate(tb => tr%N3max(eb), tk => tr%N3max(ek))
+            mb = min(tile,tb%GetNumberLabStates()-ib+1)
+            mk = min(tile,tk%GetNumberLabStates()-ik+1)
+            result(1:mb,1:mk) = 0
+            do iblock = 1, nactive, nblock
+              do k = iblock, min(nactive,iblock+nblock-1)
+                sub = active(k)
+                nb = block(eb,sub)%count
+                nk = block(ek,sub)%count
+                if(nb == 0 .or. nk == 0) cycle
+                rb = block(eb,sub)%first
+                rk = block(ek,sub)%first
+                vb = block(eb,sub)%offset
+                vk = block(ek,sub)%offset
+                ichrel = channel(sub)
+#ifdef half_precision
+                allocate(bra(nb,mb),ket(nk,mk))
+                bra = tb%mat(rb:rb+nb-1,ib:ib+mb-1)
+                ket = tk%mat(rk:rk+nk-1,ik:ik+mk-1)
+                call contract_pair(bra,ket,opjac%MatCh(ichrel,ichrel)%m,vb,vk,6.0,result,1,1,work,1,1,nb,nk)
+                deallocate(bra,ket)
+#elif defined(single_precision)
+                call contract_pair(tb%mat(:,ib:ib+mb-1),tk%mat(:,ik:ik+mk-1), &
+                    & opjac%MatCh(ichrel,ichrel)%m,vb,vk,6.0,result,1,1,work,rb,rk,nb,nk)
+#else
+                allocate(work(nb,mk))
+                call dgemm('N','N',nb,mk,nk,1.d0,opjac%MatCh(ichrel,ichrel)%m(vb,vk), &
+                    & size(opjac%MatCh(ichrel,ichrel)%m,1),tk%mat(rk,ik),size(tk%mat,1),0.d0,work,nb)
+                call dgemm('T','N',mb,mk,nb,6.d0,tb%mat(rb,ib),size(tb%mat,1),work,nb,1.d0,result,size(result,1))
+                deallocate(work)
+#endif
+              end do
+            end do
+            do j = 1, mk
+              do i = 1, mb
+                this%MatCh(ichlab,ichlab)%m(tb%LabIndex(ib+i-1),tk%LabIndex(ik+j-1)) = result(i,j)
+              end do
+            end do
+          end associate
+        end do
+      end do
+      !$omp end do
+      deallocate(result)
+      !$omp end parallel
 #ifndef MPI
       call timer%Add(s%str('TMTransChannel'),omp_get_wtime()-ti)
 #endif

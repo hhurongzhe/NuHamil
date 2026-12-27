@@ -216,6 +216,36 @@ contains
     ch_original => v_ch%chket
     ch_averaged => this%chket
     Jtot = ch_original%GetJ()
+#ifdef single_precision
+    ! Scalar NO2B channels normally enumerate identical canonical ABCT rows
+    ! for every J. Verify this once per row instead of looking up every pair.
+    block
+      logical :: canonical
+      canonical = ch_original%GetNumberStates() == ch_averaged%GetNumberStates()
+      if(canonical) then
+        do bra = 1, ch_original%GetNumberStates()
+          QNsBra = ch_original%GetABCT(bra)
+          i1 = QNsBra(1)
+          i2 = QNsBra(2)
+          i3 = QNsBra(3)
+          t12 = QNsBra(4)
+          if(ch_averaged%GetIndex(i1,i2,i3,t12) /= bra .or. ch_averaged%GetPhase(i1,i2,i3,t12) /= 1.d0) then
+            canonical = .false.
+            exit
+          end if
+        end do
+      end if
+      if(canonical) then
+        !$omp parallel do schedule(static)
+        do n1d = 1_8, size(this%v,kind=8)
+          this%v(n1d) = real(jtot+1) * v_ch%v(n1d)
+        end do
+        !$omp end parallel do
+        call timer%Add(s%str("Angle average"), omp_get_wtime() - ti)
+        return
+      end if
+    end block
+#endif
     allocate(tmp(ch_averaged%GetNumberStates(), ch_averaged%GetNumberStates()))
 #if defined(single_precision) || defined(half_precision)
     tmp(:,:) = 0.0
@@ -276,61 +306,117 @@ contains
     type(ThreeBodyJacOpIso), intent(in), target :: vjac
     type(MACRO_ADD_SUFX(TCoefs)), pointer :: tcoef
     integer :: nl, ch, nj, trans_index, bra, ket
-#if defined(half_precision)
-    real(4), allocatable :: v3(:,:), work(:,:), t(:,:)
-    real(4) :: fac
-#elif defined(single_precision)
-    real(4), allocatable :: v3(:,:), work(:,:)
-    real(4) :: fac
-#elif defined(double_precision)
-    real(8), allocatable :: v3(:,:), work(:,:)
-    real(8) :: fac
+#if defined(double_precision)
+    integer, parameter :: wp = 8
+#else
+    integer, parameter :: wp = 4
 #endif
-    real(8), pointer :: vv(:,:)
+    real(wp), allocatable :: v3(:,:), work(:,:), t(:,:), panel(:,:)
+    integer :: ne, lev, ec, hi, q, i, k, nrow, ld, off, dim, ix, iy, ny
+    integer, allocatable :: cnt(:), pos(:), perm(:), inv(:), first(:), nr(:)
     real(8) :: ti
     integer(8) :: n1d
     type(sys) :: s
     lab => this%chket
     nl = lab%GetNumberStates()
-    if(nl < 1) return
+    if (nl < 1) return
+#ifdef single_precision
+    if(jac2lab%scalar_blocks) then
+      call jac2lab%contract_no2b(vjac, this%v)
+      return
+    end if
+#endif
     allocate(v3(nl,nl))
-    v3 = 0.d0
+    v3 = 0.0_wp
     ti = omp_get_wtime()
+
+    ! Group lab rows by HO energy. Rows above the Jacobi cutoff remain zero.
+    ne = jac2lab%GetNmax()
+    allocate(cnt(0:ne+1),pos(0:ne+1),perm(nl),inv(nl),first(0:ne),nr(0:ne))
+    cnt = 0
+    do i = 1, nl
+      lev = min(ne+1,jac2lab%Lab(i)%Nmax)
+      cnt(lev) = cnt(lev) + 1
+    end do
+    pos(0) = 0
+    do lev = 1, ne+1
+      pos(lev) = pos(lev-1) + cnt(lev-1)
+    end do
+    ld = maxval(cnt(0:ne))
+    cnt = 0
+    do i = 1, nl
+      lev = min(ne+1,jac2lab%Lab(i)%Nmax)
+      cnt(lev) = cnt(lev) + 1
+      inv(i) = pos(lev) + cnt(lev)
+      perm(inv(i)) = i
+    end do
+
     do trans_index = 1, jac2lab%GetNumberChannels()
       ch = jac2lab%GetJacobiIndex(trans_index)
       tcoef => jac2lab%Chan(trans_index)
       nj = tcoef%GetNumberASJacCMStates()
-      vv => vjac%MatCh(ch,ch)%m(:nj,:nj)
-      allocate(work(nl,nj))
-#if defined(half_precision)
-      allocate(t(nl,nj))
-      t = tcoef%mat
-      fac = 6.0
-      call sgemm( 'n','n',nl,nj,nj,1.0,t,nl,real(vv),nj,0.0,work,nl )
-      call sgemm( 'n','t',nl,nl,nj, fac,work,nl,t,nl,1.0,v3,nl )
-      deallocate(t)
-#elif defined(single_precision)
-      fac = 6.0
-      call sgemm( 'n','n',nl,nj,nj,1.0,tcoef%mat,nl,real(vv),nj,0.0,work,nl )
-      call sgemm( 'n','t',nl,nl,nj, fac,work,nl,tcoef%mat,nl,1.0,v3,nl )
-#elif defined(double_precision)
-      fac = 6.d0
-      call dgemm( 'n','n',nl,nj,nj,1.d0,tcoef%mat,nl,vv,nj,0.d0,work,nl )
-      call dgemm( 'n','t',nl,nl,nj, fac,work,nl,tcoef%mat,nl,1.d0,v3,nl )
+      if (nj == 0) cycle
+      ! T conserves total energy, but V can couple different shells.
+      ec = 2*jac2lab%GetNcm(trans_index) + jac2lab%GetLcm(trans_index)
+      hi = min(ne,ec+jac2lab%SpJac%jpt(ch)%GetNmax())
+      off = 0
+      do lev = ec, hi
+        first(lev) = off+1
+        nr(lev) = jac2lab%SpJac%jpt(ch)%cfp(lev-ec)%GetNumberAStates()
+        off = off + nr(lev)
+      end do
+      if (off /= nj) error stop 'NO2B shell mismatch'
+      allocate(t(ld,nj))
+      !$omp parallel if(nl*int(nj,8)>50000) private(lev,i,k,ix,iy,ny,nrow,dim,work,panel,q)
+      !$omp do schedule(dynamic)
+      do lev = ec, hi
+        do k = first(lev), first(lev)+nr(lev)-1
+          do i = 1, cnt(lev)
+            t(i,k) = tcoef%mat(perm(pos(lev)+i),k)
+          end do
+        end do
+      end do
+      !$omp end do
+      !$omp do schedule(dynamic)
+      do lev = hi, ec, -1
+        dim = nr(lev)
+        nrow = cnt(lev)
+        if (dim == 0 .or. nrow == 0) cycle
+        ix = first(lev)
+        allocate(work(nrow,nj),panel(dim,nj))
+        panel = real(vjac%MatCh(ch,ch)%m(ix:ix+dim-1,1:nj),wp)
+#if defined(double_precision)
+        call dgemm('N','N',nrow,nj,dim,1.d0,t(1,ix),ld,panel,dim,0.d0,work,nrow)
+#else
+        call sgemm('N','N',nrow,nj,dim,1.0,t(1,ix),ld,panel,dim,0.0,work,nrow)
 #endif
-      deallocate(work)
+        deallocate(panel)
+        do q = ec, hi
+          ny = cnt(q)
+          if (ny == 0 .or. nr(q) == 0) cycle
+          iy = first(q)
+#if defined(double_precision)
+          call dgemm('N','T',nrow,ny,nr(q),6.d0,work(1,iy),nrow,t(1,iy),ld,1.d0,v3(pos(lev)+1,pos(q)+1),nl)
+#else
+          call sgemm('N','T',nrow,ny,nr(q),6.0,work(1,iy),nrow,t(1,iy),ld,1.0,v3(pos(lev)+1,pos(q)+1),nl)
+#endif
+        end do
+        deallocate(work)
+      end do
+      !$omp end do
+      !$omp end parallel
+      deallocate(t)
     end do
 
-    !$omp parallel
-    !$omp do private(bra,ket,n1d)
-    do bra = 1, lab%GetNumberStates()
+    ! Restore the original lab order before packing the lower triangle.
+    !$omp parallel do private(ket,n1d)
+    do bra = 1, nl
       do ket = 1, bra
         n1d = idx1d(bra,ket)
-        this%v(n1d) = v3(bra,ket)
+        this%v(n1d) = v3(inv(bra),inv(ket))
       end do
     end do
-    !$omp end do
-    !$omp end parallel
+    !$omp end parallel do
     deallocate(v3)
     call timer%Add(s%str('TMTransChannel'),omp_get_wtime()-ti)
   end subroutine TMTransNO2BChannel
@@ -469,9 +555,11 @@ contains
 #endif
   end subroutine SetThBMENO2B
 
-  subroutine WriteThreeBodyNO2BIso(this, f)
+  subroutine WriteThreeBodyNO2BIso(this, f, output_precision)
     class(MACRO_ADD_SUFX(ThreeBodyNO2BIso)), intent(in) :: this
     type(str), intent(in) :: f
+    character(*), optional, intent(in) :: output_precision
+    integer :: output_bytes
     type(sys) :: s
     real(8) :: ti
     if(.not. this%is_init) then
@@ -479,7 +567,28 @@ contains
       return
     end if
     ti = omp_get_wtime()
-    call write_three_body_NO2B_iso(this, f)
+    ! Existing callers (including file conversion) keep their native format.
+#if defined(single_precision)
+    output_bytes = 4
+    if (present(output_precision)) then
+      select case (output_precision)
+      case ('half')
+        output_bytes = 2
+      case ('single')
+        output_bytes = 4
+      case ('double')
+        output_bytes = 8
+      case default
+        error stop 'Unknown scalar NO2B output precision'
+      end select
+      write(*,'(2a)') '# Scalar NO2B lab calculation: FP32, output: ', output_precision
+    end if
+#elif defined(half_precision)
+    output_bytes = 2
+#else
+    output_bytes = 8
+#endif
+    call write_three_body_NO2B_iso(this, f, output_bytes)
     call timer%Add(s%str('Write to file'), omp_get_wtime() - ti)
   end subroutine WriteThreeBodyNO2BIso
 
@@ -497,37 +606,61 @@ contains
     call timer%Add(s%str('Read from file'), omp_get_wtime() - ti)
   end subroutine ReadThreeBodyNO2BIso
 
-  subroutine write_three_body_NO2B_iso(this, f)
+  subroutine write_three_body_NO2B_iso(this, f, output_bytes)
+    integer, intent(in) :: output_bytes
     class(MACRO_ADD_SUFX(ThreeBodyNO2BIso)), intent(in) :: this
     type(str), intent(in) :: f
     type(sys) :: s
 
     if(s%find(f,s%str('.txt'))) then
-      call write_three_body_NO2B_iso_ascii(this, f)
+      call write_three_body_NO2B_iso_ascii(this, f, output_bytes)
       return
     end if
 
     if(s%find(f,s%str('.me3j.gz'))) then
-      call write_three_body_NO2B_iso_gzip_me3j(this, f)
+      call write_three_body_NO2B_iso_gzip_me3j(this, f, output_bytes)
       return
     end if
 
     if(s%find(f,s%str('.me3j'))) then
-      call write_three_body_NO2B_iso_ascii_me3j(this,f)
+      call write_three_body_NO2B_iso_ascii_me3j(this, f, output_bytes)
       return
     end if
 
     if(s%find(f,s%str('.stream.bin'))) then
-      call write_three_body_NO2B_binary_stream(this, f)
+      call write_three_body_NO2B_binary_stream(this, f, output_bytes)
       return
     end if
 
     write(*,'(a)') ' Unknown format, writting file assuming readable me3j'
-    call write_three_body_NO2B_iso_ascii_me3j(this,f)
+    call write_three_body_NO2B_iso_ascii_me3j(this, f, output_bytes)
     return
   end subroutine write_three_body_NO2B_iso
 
-  subroutine write_three_body_NO2B_iso_ascii(this, f)
+  ! Text formats retain their fixed column widths. Quantize only when
+  ! formatting half output, after the final phase and angle average.
+  function text_value(value, output_bytes) result(r)
+    integer, intent(in) :: output_bytes
+#ifdef double_precision
+    real(8), intent(in) :: value
+    real(8) :: r
+#else
+    real(4), intent(in) :: value
+    real(4) :: r
+#endif
+#ifdef single_precision
+    type(my_real16) :: half
+    if (output_bytes == 2) then
+      half = value
+      r = half
+      return
+    end if
+#endif
+    r = value
+  end function text_value
+
+  subroutine write_three_body_NO2B_iso_ascii(this, f, output_bytes)
+    integer, intent(in) :: output_bytes
     class(MACRO_ADD_SUFX(ThreeBodyNO2BIso)), intent(in) :: this
     type(str), intent(in) :: f
     integer :: wunit = 25
@@ -606,7 +739,7 @@ contains
                       do t123 = 1, min(2*t12+1, 2*t45+1), 2
                         total_num = total_num + 1
                         write(wunit,'(10i4,f12.6)') i1, i2, i3, t12, i4, i5, i6, t45, J, T123, &
-                            & this%GetThBMENO2B(i1,i2,i3,t12,i4,i5,i6,t45,J,T123)
+                            & text_value(this%GetThBMENO2B(i1,i2,i3,t12,i4,i5,i6,t45,J,T123),output_bytes)
                       end do
                     end do
                   end do
@@ -627,8 +760,9 @@ contains
     close(wunit)
   end subroutine write_three_body_NO2B_iso_ascii
 
-  subroutine write_three_body_NO2B_iso_gzip_me3j(this, f)
+  subroutine write_three_body_NO2B_iso_gzip_me3j(this, f, output_bytes)
     use, intrinsic :: iso_c_binding
+    integer, intent(in) :: output_bytes
     class(MACRO_ADD_SUFX(ThreeBodyNO2BIso)), intent(in) :: this
     type(str), intent(in) :: f
     type(NO2BThreeBodyIsoSpace), pointer :: lab
@@ -645,7 +779,7 @@ contains
     integer :: J, t12, t45
     integer,allocatable :: matches(:)
     integer :: nm,k6
-#ifdef half_precision
+#if defined(half_precision) || defined(single_precision)
     type(my_real16) :: code
     character(16),allocatable :: fields(:)
     integer,allocatable :: bits(:)
@@ -679,14 +813,15 @@ contains
     e2max = lab%GetE2max()
     e3max = lab%GetE3max()
     allocate(matches(sps%norbs))
-#ifdef half_precision
-    ! Cache the exact formatted FP32 input including the sign of zero.
-    allocate(fields(-32768:32767),bits(-32768:32767),filled(-32768:32767))
-    bits=0
-    filled=.false.
-#else
-    allocate(v_buffer(buffer_length))
+#if defined(half_precision) || defined(single_precision)
+    if (output_bytes == 2) then
+      ! Cache the exact formatted FP32 input including the sign of zero.
+      allocate(fields(-32768:32767),bits(-32768:32767),filled(-32768:32767))
+      bits=0
+      filled=.false.
+    end if
 #endif
+    if (output_bytes /= 2) allocate(v_buffer(buffer_length))
     total_num = 0; cntbf = 0
     do i1 = 1, sps%norbs
       n1 = sps%orb(i1)%n
@@ -744,21 +879,27 @@ contains
                         total_num = total_num + 1
                         cntbf = cntbf + 1
                         v123 = this%GetThBMENO2B(i1,i2,i3,t12,i4,i5,i6,t45,J,T123)
-#ifdef half_precision
-                        code=v123
-                        ix=code%i16
-                        if(.not.filled(ix).or.bits(ix)/=transfer(v123,0))then
-                          write(fields(ix),'(f16.8)')v123
-                          bits(ix)=transfer(v123,0)
-                          filled(ix)=.true.
+#if defined(half_precision) || defined(single_precision)
+                        if (output_bytes == 2) then
+                          code=v123
+                          ix=code%i16
+#ifdef single_precision
+                          v123=code
+#endif
+                          if(.not.filled(ix).or.bits(ix)/=transfer(v123,0))then
+                            write(fields(ix),'(f16.8)')v123
+                            bits(ix)=transfer(v123,0)
+                            filled(ix)=.true.
+                          end if
+                          jj=16*cntbf
+                          buffer(jj-15:jj)=fields(ix)
+                          if(cntbf==10)then
+                            err=gzip_writeline(fp,buffer(:160),160)
+                            cntbf=0
+                          end if
+                          cycle
                         end if
-                        jj=16*cntbf
-                        buffer(jj-15:jj)=fields(ix)
-                        if(cntbf==10)then
-                          err=gzip_writeline(fp,buffer(:160),160)
-                          cntbf=0
-                        end if
-#else
+#endif
                         v_buffer(cntbf) = v123
                         if(cntbf == buffer_length) then
                           do cnt = 1, cntbf/10
@@ -767,7 +908,6 @@ contains
                           end do
                           cntbf = 0
                         end if
-#endif
                       end do
                     end do
                   end do
@@ -784,30 +924,31 @@ contains
       end do
     end do
 
-#ifdef half_precision
-    if(cntbf>0)err=gzip_writeline(fp,buffer(:16*cntbf),16*cntbf)
-#else
-    if(cntbf > 0) then
-      do cnt = 1, cntbf/10
-        write(buffer,'(10f16.8)') v_buffer(10*(cnt-1)+1:10*cnt)
-        err = gzip_writeline(fp, trim(buffer), len_trim(buffer))
-      end do
+    if (output_bytes == 2) then
+      if(cntbf>0)err=gzip_writeline(fp,buffer(:16*cntbf),16*cntbf)
+    else
+      if(cntbf > 0) then
+        do cnt = 1, cntbf/10
+          write(buffer,'(10f16.8)') v_buffer(10*(cnt-1)+1:10*cnt)
+          err = gzip_writeline(fp, trim(buffer), len_trim(buffer))
+        end do
 
-      nrest = cntbf - 10 * (cntbf/10)
-      if(nrest > 0) then
-        cfmt = '(xf16.8)'
-        write(cfmt(2:2),'(i1)') nrest
-        write(buffer,cfmt) v_buffer((cntbf/10)*10+1:cntbf)
-        err = gzip_writeline(fp, trim(buffer), len_trim(buffer))
+        nrest = cntbf - 10 * (cntbf/10)
+        if(nrest > 0) then
+          cfmt = '(xf16.8)'
+          write(cfmt(2:2),'(i1)') nrest
+          write(buffer,cfmt) v_buffer((cntbf/10)*10+1:cntbf)
+          err = gzip_writeline(fp, trim(buffer), len_trim(buffer))
+        end if
       end if
+      deallocate(v_buffer)
     end if
-    deallocate(v_buffer)
-#endif
     write(*,'(a,i13)') 'Number of three-body matrix elements is ', total_num
     err = gzip_close(fp)
   end subroutine write_three_body_NO2B_iso_gzip_me3j
 
-  subroutine write_three_body_NO2B_iso_ascii_me3j(this, f)
+  subroutine write_three_body_NO2B_iso_ascii_me3j(this, f, output_bytes)
+    integer, intent(in) :: output_bytes
     class(MACRO_ADD_SUFX(ThreeBodyNO2BIso)), intent(in) :: this
     type(str), intent(in) :: f
     type(NO2BThreeBodyIsoSpace), pointer :: lab
@@ -893,7 +1034,7 @@ contains
                       do t123 = 1, min(2*t12+1, 2*t45+1), 2
                         total_num = total_num + 1
                         cntbf = cntbf + 1
-                        v123 = this%GetThBMENO2B(i1,i2,i3,t12,i4,i5,i6,t45,J,T123)
+                        v123 = text_value(this%GetThBMENO2B(i1,i2,i3,t12,i4,i5,i6,t45,J,T123),output_bytes)
                         v_buffer(cntbf) = v123
                         if(cntbf == buffer_length) then
                           write(wunit,'(10f16.8)') v_buffer(:)
@@ -923,7 +1064,8 @@ contains
     close(wunit)
   end subroutine write_three_body_NO2B_iso_ascii_me3j
 
-  subroutine write_three_body_NO2B_binary_stream(this, f)
+  subroutine write_three_body_NO2B_binary_stream(this, f, output_bytes)
+    integer, intent(in) :: output_bytes
     class(MACRO_ADD_SUFX(ThreeBodyNO2BIso)), intent(in) :: this
     type(str), intent(in) :: f
     integer :: wunit = 25
@@ -940,11 +1082,14 @@ contains
     integer :: J, t12, t45
     integer, allocatable :: matches(:)
     integer :: nm,k6
+    integer, parameter :: block_size = 1048576
     integer :: cntbf
     integer(8) :: total_num=0
 #if defined(single_precision)
     real(4), allocatable :: v_buffer(:)
     real(4) :: v123
+    integer(2), allocatable :: packed(:)
+    real(8), allocatable :: widened(:)
 #elif defined(half_precision)
     integer(2), allocatable :: v_buffer(:)
     real(4) :: tmp
@@ -960,7 +1105,11 @@ contains
     emax = lab%GetEmax()
     e2max = lab%GetE2max()
     e3max = lab%GetE3max()
-    allocate(v_buffer(buffer_length),matches(sps%norbs))
+    allocate(v_buffer(block_size),matches(sps%norbs))
+#ifdef single_precision
+    if (output_bytes == 2) allocate(packed(block_size))
+    if (output_bytes == 8) allocate(widened(block_size))
+#endif
     total_num = 0; cntbf = 0
 
     do i1 = 1, sps%norbs
@@ -1025,8 +1174,8 @@ contains
 #endif
 
                         v_buffer(cntbf) = v123
-                        if(cntbf == buffer_length) then
-                          write(wunit) v_buffer
+                        if(cntbf == block_size) then
+                          call flush_block(cntbf)
                           cntbf = 0
                         end if
                       end do
@@ -1046,11 +1195,33 @@ contains
     end do
 
     if(cntbf > 0) then
-      write(wunit) v_buffer(1:cntbf)
+      call flush_block(cntbf)
     end if
     close(wunit)
     write(*,'(a,i13)') 'Number of three-body matrix elements is ', total_num
     deallocate(v_buffer)
+  contains
+    subroutine flush_block(n)
+      integer, intent(in) :: n
+#ifdef single_precision
+      integer :: i
+      type(my_real16) :: half
+      ! Reuse the native half codec and preserve the headerless stream layout.
+      if (output_bytes == 2) then
+        do i = 1, n
+          half = v_buffer(i)
+          packed(i) = half%i16
+        end do
+        write(wunit) packed(1:n)
+        return
+      else if (output_bytes == 8) then
+        widened(1:n) = real(v_buffer(1:n),8)
+        write(wunit) widened(1:n)
+        return
+      end if
+#endif
+      write(wunit) v_buffer(1:n)
+    end subroutine flush_block
   end subroutine write_three_body_NO2B_binary_stream
 
   subroutine read_three_body_NO2B_iso(this, f)

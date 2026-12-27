@@ -130,18 +130,8 @@ contains
     write(*,"(a)") "# Three-body matrix element w/ isospin formalism (Scalar, NO2B)"
     write(*,"(a,i3,a,i3,a,i3)") "# emax=", params%emax, ", e2max=", params%e2max, &
         & ", e3max=", params%e3max
-    if(params%lab_3bme_precision%val=="half") then
-      write(*,"(a)") "# half precision"
-      fact = 1.d0
-    end if
-    if(params%lab_3bme_precision%val=="single") then
-      write(*,"(a)") "# single precision"
-      fact = 2.d0
-    end if
-    if(params%lab_3bme_precision%val=="double") then
-      write(*,"(a)") "# double precision"
-      fact = 4.d0
-    end if
+    write(*,"(2a)") "# FP32 lab storage, output precision: ", params%lab_3bme_precision%val
+    fact = 2.d0  ! Four bytes per element in a packed triangle.
 
     call sps%init(params%emax, params%lmax)
     call lab%init(sps, params%e2max, params%e3max)

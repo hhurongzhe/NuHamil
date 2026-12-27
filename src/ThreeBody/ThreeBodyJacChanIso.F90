@@ -584,7 +584,7 @@ contains
 
     call A%ini(this%n_states_nas, this%n_states_nas)
     !$omp parallel
-    !$omp do private(bra, nas1, ket, nas2, anti) schedule(dynamic)
+    !$omp do private(bra, nas1, ket, nas2, anti) schedule(dynamic,12)
     do bra = 1, this%n_states_nas
       nas1 => this%NAS(bra)
       do ket = 1, bra
@@ -717,7 +717,12 @@ contains
     integer, intent(in) :: n45, l45, s45, j45, t45, n6, l6, j6
     integer, intent(in) :: jtot, ttot
     integer :: lambda, lambda_min, lambda_max, stot, is_min, is_max
-    real(8) :: ex
+    real(8) :: ex,bracket
+    integer(8) :: tag
+    integer :: slot
+    integer(8),save :: tags(0:65535)=-1
+    real(8),save :: cache(0:65535)
+    !$omp threadprivate(tags,cache)
 
     anti = 0.d0; ex = 0.d0
     if(2 * n12 + l12 + 2 * n3 + l3 /= 2 * n45 + l45 + 2 * n6 + l6) return
@@ -729,6 +734,20 @@ contains
       lambda_min = max(iabs(l12 - l3), iabs(l45 - l6), iabs(jtot - stot)/2)
       lambda_max = min(l12 + l3, l45 + l6, (jtot + stot)/2)
       do lambda = lambda_min, lambda_max
+        ! Each HO quantum number and lambda is below 64 for N<=63.
+        ! Full tags protect against collisions. Mass ratio is always 1/3.
+        if(2*n12+l12+2*n3+l3<=63)then
+          tag=n12+64_8*(l12+64_8*(n3+64_8*(l3+64_8*(n45+64_8*(l45+64_8*(n6+64_8*(l6+64_8*lambda)))))))
+          slot=int(ibits(ieor(tag,ishft(tag,-29))*413_8,25,16))
+          slot=ieor(slot,int(ibits(tag*173_8,43,16)))
+          if(tags(slot)/=tag)then
+            cache(slot)=gmosh(n12,l12,n3,l3,n45,l45,n6,l6,lambda,1.d0/3.d0)
+            tags(slot)=tag
+          end if
+          bracket=cache(slot)
+        else
+          bracket=gmosh(n12,l12,n3,l3,n45,l45,n6,l6,lambda,1.d0/3.d0)
+        end if
         ex = ex + &
             &  dsqrt(dble(2*j12+1) * dble(j3+1) * dble(2*lambda+1) * dble(stot+1)) * &
             &  dsqrt(dble(2*j45+1) * dble(j6+1) * dble(2*lambda+1) * dble(stot+1)) * &
@@ -738,7 +757,7 @@ contains
             &  ninejs%get(1,j6,2*l6,stot,jtot,2*lambda,2*s45,2*j45,2*l45) * &
             &  dsqrt(dble(2*s12+1) * dble(2*s45+1)) * &
             &  sixjs%get(1,1,2*s12,1,stot,2*s45) * &
-            &  gmosh(n12, l12, n3, l3, n45, l45, n6, l6, lambda, 1.d0/3.d0)
+            &  bracket
         !ex = ex + &
         !    &  init4j(l12, s12, l3, 1)%inter4j(j12, j3, lambda, stot)%v(jtot) * &
         !    &  init4j(l45, s45, l6, 1)%inter4j(j45, j6, lambda, stot)%v(jtot) * &

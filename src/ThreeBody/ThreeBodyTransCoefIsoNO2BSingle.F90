@@ -6,6 +6,8 @@ module ThreeBodyTransCoefIsoNO2BSingle
   use ThreeBodyJacobiSpace
   use ThreeBodyLabSpaceIsoNO2B
   use ThreeBodyTransCoefIsospinSingle
+  use ThreeBodyTransformBlocks
+  use ThreeBodyJacOpsIso, only: ThreeBodyJacOpIso
   implicit none
 #define single_precision
 #define PRECISION Single

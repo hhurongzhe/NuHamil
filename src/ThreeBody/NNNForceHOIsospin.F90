@@ -355,7 +355,7 @@ contains
     type(InputParameters), intent(in) :: params
     logical, intent(in), optional :: verbose
     type(ThreeBodyJacIsoChan), pointer :: jac
-    type(DMat) :: cfp, work
+    type(DMat) :: work
     real(8) :: LECs(5)
     integer :: north, nphys
 
@@ -365,15 +365,50 @@ contains
     nphys = jac%GetNumberNAStates()
     if(north < 1 .or. nphys < 1) return
     call work%zeros(nphys,nphys)
-    cfp = jac%GetCFPMat()
+    ! CFP already available by shell
     call set_nnn_int_chEFT_n2lo_isospin(work, jac, LECs, params%Regulator, &
         & params%RegulatorPower, params%Lambda_3nf_local, params%Lambda_3nf_nonlocal, &
         & params%Ngrid_3nf, params%J12max, params%save_3nf_before_lec, &
         & params%j3max_initial_3nf, params%path_to_tmp_dir, params%path_to_Hebeler_files, &
         & params%Hebeler_fn_head, params%Hebeler_fn_tails)
-    this%DMat = cfp%T() * work * cfp
+    ! The stored CFP blocks have AS rows and NAS columns. Compute
+    ! (C^T V) C without constructing the full block-diagonal matrix.
+    block
+      integer :: shell, ket, ne, na, nb, nk, mk
+      integer, allocatable :: nas_start(:), as_start(:)
+      real(8), allocatable :: tmp(:,:)
+      ne = jac%GetNmax()
+      allocate(nas_start(0:ne+1), as_start(0:ne+1))
+      nas_start(0) = 1
+      as_start(0) = 1
+      do shell = 0, ne
+        nas_start(shell+1) = nas_start(shell) + jac%cfp(shell)%GetNumberNAStates()
+        as_start(shell+1) = as_start(shell) + jac%cfp(shell)%GetNumberAStates()
+      end do
+      if (nas_start(ne+1) /= nphys+1 .or. as_start(ne+1) /= north+1) error stop 'CFP dimensions'
+
+      ! Each task writes a disjoint set of AS rows.
+      !$omp parallel do schedule(dynamic) private(ket,na,nb,nk,mk,tmp)
+      do shell = ne, 0, -1
+        na = nas_start(shell+1) - nas_start(shell)
+        nb = as_start(shell+1) - as_start(shell)
+        if (nb == 0) cycle
+        allocate(tmp(nb,nphys))
+        call dgemm('N','N',nb,nphys,na,1.d0,jac%cfp(shell)%m,nb, &
+            & work%m(nas_start(shell),1),nphys,0.d0,tmp,nb)
+        do ket = 0, ne
+          nk = nas_start(ket+1) - nas_start(ket)
+          mk = as_start(ket+1) - as_start(ket)
+          if (mk == 0) cycle
+          call dgemm('N','T',nb,mk,nk,1.d0,tmp(1,nas_start(ket)),nb,jac%cfp(ket)%m,mk, &
+              & 0.d0,this%m(as_start(shell),as_start(ket)),north)
+        end do
+        deallocate(tmp)
+      end do
+      !$omp end parallel do
+    end block
     call work%fin()
-    call cfp%fin()
+
     select case(params%Regulator%val)
     case("LNL","lnl",'local-non-local',"Local-Non-Local")
       call multiply_non_local_regulator_hospace(this%DMat, this%jacobi_ch_ket, params, verbose)

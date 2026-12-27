@@ -60,6 +60,8 @@ subroutine MACRO_ADD_SUFX(trans_to_lab_basis_isospin_)(params)
 
   end if
 
+  ! Scalar NO2B always uses FP32 lab coefficients, MPI payloads and channel
+  ! files. The requested precision is applied only by the final writer.
   if(params%only_no2b_elements) then
     do loop = 1, size(params%Operators)
 
@@ -69,13 +71,13 @@ subroutine MACRO_ADD_SUFX(trans_to_lab_basis_isospin_)(params)
               & "NNN_cD", "NNN_OPE", "NNN_cE", "NNN_Contact", "NNN_Genuine", &
               & "NNNfrom2N", "NNNfrom2N_central", "NNNfrom2N_spinorbit", "NNNfrom2N_tensor", "NNNfromTkin",&
               & "NNNinduced", "NNNinduced_N3LO_EM500_OPE", "NNNinduced_N3LO_EM500_TPE", "NNNinduced_N3LO_EM500_Contacts")
-          call MACRO_ADD_SUFX(trans_to_lab_no2b_)(params, params%Operators(loop))
+          call trans_to_lab_no2b_Single(params, params%Operators(loop))
         case default
           call MACRO_ADD_SUFX(trans_to_lab_no2b_tensor_)(params, params%Operators(loop))
         end select
       end if
-      if(params%no2b_channel_begin > 0 ) call MACRO_ADD_SUFX(trans_to_lab_no2b_writing_)(params, params%Operators(loop))
-      if(params%no2b_channel_begin == -100 ) call MACRO_ADD_SUFX(merge_trans_to_lab_no2b_)(params, params%Operators(loop))
+      if(params%no2b_channel_begin > 0 ) call trans_to_lab_no2b_writing_Single(params, params%Operators(loop))
+      if(params%no2b_channel_begin == -100 ) call merge_trans_to_lab_no2b_Single(params, params%Operators(loop))
 
     end do
     return
@@ -179,7 +181,8 @@ contains
     end if
 
     if(.not. jac%is_Constructed) call jac%init(params%hw,params%jmax3,params%e3max,params%ramp,params%N3max,params%path_to_tmp_dir)
-    if(.not. jac2lab%is_Constructed) call jac2lab%init(jac, lab, params%e3max, params%jmax3, params%nblock)
+    if(.not. jac2lab%is_Constructed) call jac2lab%init(jac, lab, params%e3max, params%jmax3, params%nblock, &
+        & scalar_only=size(params%Operators)==1 .and. .not.oplab%reduced_me())
 
     call opjac%init(jac, oprtr)
     select case(oprtr%val)
@@ -566,6 +569,7 @@ contains
   end function get_file_name
 end subroutine MACRO_ADD_SUFX(trans_to_lab_monopole_writing_)
 
+#ifdef single_precision
 subroutine MACRO_ADD_SUFX(trans_to_lab_no2b_)(params, opname)
   type(InputParameters), intent(in) :: params
   type(str), intent(in) :: opname
@@ -637,7 +641,7 @@ subroutine MACRO_ADD_SUFX(trans_to_lab_no2b_)(params, opname)
     opjac = optmp
   end if
 
-  call jac2lab%store_couplings(jac,params%e3max)
+  call jac2lab%store_couplings(jac,params%e3max,scalar_only=.true.)
   if(myrank == 0) then
     write(*,*)
     write(*,'("############################################################")')
@@ -663,7 +667,7 @@ subroutine MACRO_ADD_SUFX(trans_to_lab_no2b_)(params, opname)
   call parent_child_procedure_data_transfer(trans_to_lab_no2b_channel, receive_data, lab_no2b%GetNumberChannels(), time_ms)
   if(nprocs>1) call timer%add(sy%str('MPI parent-child, TMtrans: '), time_ms)
   call jac2lab%release_couplings()
-  if(myrank == 0) call opno2b%writef(filename)
+  if(myrank == 0) call opno2b%writef(filename,params%lab_3bme_precision%val)
   call opjac%fin()
   if(myrank == 0) call lab_no2b%fin()
 contains
@@ -814,7 +818,7 @@ subroutine MACRO_ADD_SUFX(merge_trans_to_lab_no2b_)(params, opname)
   do i_ch = 1, lab_no2b%GetNumberChannels()
     call merge_channel(i_ch)
   end do
-  if(myrank == 0) call opno2b%writef(filename)
+  if(myrank == 0) call opno2b%writef(filename,params%lab_3bme_precision%val)
   if(myrank == 0) call lab_no2b%fin()
 contains
   subroutine merge_channel(ich_in)
@@ -826,6 +830,7 @@ contains
     integer :: J, P, T, J12, P12, J3, P3, ch
     !real(8) :: t1, t2, t3, t4
     integer :: runit=22
+    integer(8) :: file_bytes
     type(sys) :: s
     type(str) :: fn
 
@@ -853,7 +858,12 @@ contains
       write(*,*) "Error, file doesn't exist: ", fn%val
       stop
     end if
-    open(runit, file=fn%val, form="unformatted", access="stream")
+    inquire(file=fn%val, size=file_bytes)
+    if (file_bytes /= 4_8*size(oplab_ch_no2b%v,kind=8)) then
+      write(*,'(2a)') 'Invalid FP32 NO2B channel file: ', fn%val
+      error stop 'Regenerate NO2B channel files with the current executable'
+    end if
+    open(runit, file=fn%val, form="unformatted", access="stream", status="old", action="read")
     read(runit) oplab_ch_no2b%v(:)
     close(runit)
     opno2b%MatCh(ch)%v(:) = opno2b%MatCh(ch)%v(:) + oplab_ch_no2b%v(:)
@@ -933,7 +943,7 @@ subroutine MACRO_ADD_SUFX(trans_to_lab_no2b_writing_)(params, opname)
     if(myrank==0) write(*,*) "unsupported operator:", trim(opname%val)
     return
   end select
-  call jac2lab%store_couplings(jac,params%e3max)
+  call jac2lab%store_couplings(jac,params%e3max,scalar_only=.true.)
   if(myrank == 0) then
     write(*,*)
     write(*,'("############################################################")')
@@ -996,7 +1006,7 @@ contains
     call oplab_ch%trans(jac2lab, opjac)
     call oplab_ch_no2b%AngleAverage(oplab_ch)
     fn = get_file_name(ich_in)
-    open(wunit, file=fn%val, form="unformatted", access="stream")
+    open(wunit, file=fn%val, form="unformatted", access="stream", status="replace", action="write")
     write(wunit) oplab_ch_no2b%v(:)
     close(wunit)
     call jac2lab%fin()
@@ -1013,6 +1023,8 @@ contains
     f = dir + s%str("/no2b_temp_ch") + s%str(ch) + s%str(".bin")
   end function get_file_name
 end subroutine MACRO_ADD_SUFX(trans_to_lab_no2b_writing_)
+
+#endif
 
 subroutine MACRO_ADD_SUFX(trans_to_lab_no2b_tensor_)(params, opname)
   type(InputParameters), intent(in) :: params
