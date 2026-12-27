@@ -369,6 +369,7 @@ contains
 
   contains
     subroutine inside_hamil(loop)
+      use ThreeBodyJacChanIso, only: read_cache_shape
       integer, intent(in) :: loop
       integer :: ch, Nmax_file
       type(str) :: fn, fn_v
@@ -382,6 +383,13 @@ contains
       fn = jch%GetFileName(ms%jpt(ch)%GetJ(), &
           &  ms%jpt(ch)%GetParity(), ms%jpt(ch)%GetT(), Nmax_file, params%path_to_tmp_dir)
       ex = s%isfile(fn, s%str('set_three_body_jac_operator'))
+      if(params%renorm%val == 'bare' .and. params%only_no2b_elements .and. .not.params%hw_conversion) then
+        call read_cache_shape(jch,fn,ms%jpt(ch)%GetJ(),ms%jpt(ch)%GetParity(),ms%jpt(ch)%GetT(), &
+            & Nmax_file,ms%jpt(ch))
+        fn_v = ut%GetFileName(jch,params%hw,this%GetOpName(),params,params%lambda)
+        call read_principal_block(this%MatCh(ch,ch), fn_v, jch%GetNumberAStates())
+        return
+      end if
       open(iunit, file=fn%val, form='unformatted', access='stream')
       call jch%readf(ms%GetFrequency(),iunit)
       close(iunit)
@@ -394,6 +402,33 @@ contains
       close(iunit)
       call jch%fin()
     end subroutine inside_hamil
+
+    subroutine read_principal_block(op, f, ndim)
+      type(ThreeBodyJacOpChanIso), intent(inout) :: op
+      type(str), intent(in) :: f
+      integer, intent(in) :: ndim
+      integer :: u, n, m, j
+      integer(8) :: offset, length
+      real(8) :: ti
+
+      ti = omp_get_wtime()
+      open(newunit=u, file=f%val, status='old', form='unformatted', access='stream', action='read')
+      read(u) n
+      inquire(unit=u, size=length, pos=offset)
+      m = size(op%m,1)
+      if(n /= ndim .or. m > n .or. size(op%m,2) /= m) error stop 'Wrong Jacobi dimensions'
+      if(length /= offset-1+8_8*n*n) error stop 'Wrong Jacobi file size'
+      if(m == n) then
+        read(u) op%m
+      else
+        do j = 1, m
+          read(u,pos=offset+8_8*n*(j-1)) op%m(:,j)
+        end do
+      end if
+      close(u)
+      op%is_zero = .false.
+      call timer%add(s%str('Read from file'),omp_get_wtime()-ti)
+    end subroutine read_principal_block
 
     subroutine inside_ops(loop)
       integer, intent(in) :: loop
@@ -466,30 +501,25 @@ contains
       input = params
       call opeff%evolve(input, Nmax_file_bra, Nmax_file_ket)
 
-      fn_ut_bra = ut%GetFileName(jbra,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
-      fn_ut_ket = ut%GetFileName(jket,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
-      ex = s%isfile(fn_ut_bra, s%str('In set_three_body_jac_operator'))
-      ex = s%isfile(fn_ut_ket, s%str('In set_three_body_jac_operator'))
-      if(chbra == chket) then
-        open(iunit_ket, file=fn_ut_ket%val, form='unformatted', access='stream')
-        call this%MatCh(chbra,chket)%set(jbra, jket, iunit_ket, iunit_ket, op, opeff, &
-            & Nmax_file_bra,Nmax_file_ket, params%hw, params%hw_target, params%hw_conversion, subtract_mode)
+      if(params%renorm%val == 'bare') then
+        call this%MatCh(chbra,chket)%set(jbra, jket, op=op, opeff=opeff, &
+            & Nmax_bra=Nmax_file_bra, Nmax_ket=Nmax_file_ket, hw_orig=params%hw, &
+            & hw_target=params%hw_target, hw_conv=params%hw_conversion, subtract=subtract_mode)
+      else
+        fn_ut_ket = ut%GetFileName(jket,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
+        open(iunit_ket, file=fn_ut_ket%val, status='old', form='unformatted', access='stream')
+        if(chbra == chket) then
+          call this%MatCh(chbra,chket)%set(jbra, jket, iunit_ket, iunit_ket, op, opeff, &
+              & Nmax_file_bra,Nmax_file_ket, params%hw, params%hw_target, params%hw_conversion, subtract_mode)
+        else
+          fn_ut_bra = ut%GetFileName(jbra,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
+          open(iunit_bra, file=fn_ut_bra%val, status='old', form='unformatted', access='stream')
+          call this%MatCh(chbra,chket)%set(jbra, jket, iunit_bra, iunit_ket, op, opeff, &
+              & Nmax_file_bra,Nmax_file_ket, params%hw, params%hw_target, params%hw_conversion, subtract_mode)
+          close(iunit_bra)
+        end if
         close(iunit_ket)
-        call jbra%fin()
-        call jket%fin()
-        call opeff%fin()
-        call op%fin()
-        call relbra%fin()
-        call relket%fin()
-        return
       end if
-
-      open(iunit_bra, file=fn_ut_bra%val, form='unformatted', access='stream')
-      open(iunit_ket, file=fn_ut_ket%val, form='unformatted', access='stream')
-      call this%MatCh(chbra,chket)%set(jbra, jket, iunit_bra, iunit_ket, op, opeff, &
-          & Nmax_file_bra,Nmax_file_ket, params%hw, params%hw_target, params%hw_conversion, subtract_mode)
-      close(iunit_bra)
-      close(iunit_ket)
       call jbra%fin()
       call jket%fin()
       call opeff%fin()

@@ -44,7 +44,9 @@ module MyLibrary
   integer, parameter, private :: slots=65536
   integer(8),save,private :: tag6(0:slots-1)=-1
   real(8),save,private :: val6(0:slots-1),cg0(0:32,0:32,0:32)=huge(1.d0)
-  !$omp threadprivate(tag6,val6,cg0)
+  integer(8), save, private :: tag9(0:slots-1) = -1
+  real(8), save, private :: val9(0:slots-1)
+  !$omp threadprivate(tag6,val6,cg0,tag9,val9)
   private :: dtrinomial_func
   private :: triangle
   private :: dbinomial_func
@@ -595,7 +597,31 @@ contains
 
     end function raw6
 
+    ! gmosh passes nonnegative doubled angular momenta. Nine 7-bit
+    ! arguments fit a signed 64-bit tag. A slot collision only costs a miss.
     function ninej(j11, j12, j13, j21, j22, j23, j31, j32, j33) result(s)
+      integer, intent(in) :: j11, j12, j13, j21, j22, j23, j31, j32, j33
+      real(8) :: s
+      integer(8) :: key, mix
+      integer :: h
+
+      if(max(j11,j12,j13,j21,j22,j23,j31,j32,j33) > 127) then
+        s = raw9(j11,j12,j13,j21,j22,j23,j31,j32,j33)
+        return
+      end if
+      key = j31 + 128_8*(j32 + 128_8*j33)
+      key = j21 + 128_8*(j22 + 128_8*(j23 + 128_8*key))
+      key = j11 + 128_8*(j12 + 128_8*(j13 + 128_8*key))
+      mix = ieor(ishft(key,-31), ibits(key,0,31))
+      h = int(ibits(mix*184385579_8,15,16))
+      if(tag9(h) /= key) then
+        val9(h) = raw9(j11,j12,j13,j21,j22,j23,j31,j32,j33)
+        tag9(h) = key
+      end if
+      s = val9(h)
+    end function ninej
+
+    function raw9(j11, j12, j13, j21, j22, j23, j31, j32, j33) result(s)
       !
       !  9j coefficient
       !
@@ -624,7 +650,7 @@ contains
       end do
       s = s * (-1)**kmin
 
-    end function ninej
+    end function raw9
 
   end function gmosh
 

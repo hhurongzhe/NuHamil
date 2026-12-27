@@ -1068,6 +1068,195 @@ contains
     integer, intent(in) :: output_bytes
     class(MACRO_ADD_SUFX(ThreeBodyNO2BIso)), intent(in) :: this
     type(str), intent(in) :: f
+#ifdef single_precision
+    ! Group ket triples by pair parity and spectator (l,j). Within one
+    ! group, the stream restriction i4 <= i1 selects a contiguous prefix.
+    type :: Triple
+      integer :: lo, hi, start
+    end type Triple
+    type :: KetGroup
+      type(Triple), allocatable :: ket(:)
+      integer, allocatable :: channel(:,:), idx(:,:)
+    end type KetGroup
+    type :: BraJob
+      integer :: group, row, last
+      integer(8) :: length, offset
+    end type BraJob
+    type(KetGroup), allocatable :: groups(:)
+    type(BraJob), allocatable :: jobs(:)
+    type(NO2BThreeBodyIsoSpace), pointer :: lab
+    type(OrbitsIsospin), pointer :: sps
+    integer, allocatable :: nrow(:), nidx(:)
+    integer :: wunit, e2max, e3max, jmax, ng, njobs, first, last, i, g
+    integer(8) :: capacity, total_num, n
+    real(4), allocatable :: values(:)
+    integer(2), allocatable :: packed(:)
+    real(8), allocatable :: widened(:)
+
+    lab => this%ms
+    sps => lab%sps
+    e2max = lab%GetE2max()
+    e3max = lab%GetE3max()
+    jmax = min(2*sps%lmax,e2max)+1
+    ng = 2*lab%one%GetNumberChannels()
+    allocate(groups(ng),nrow(ng),nidx(ng))
+    call group_triples(.false.)
+    allocate(jobs(njobs))
+    do g = 1, ng
+      allocate(groups(g)%ket(nrow(g)),groups(g)%idx(3,nidx(g)),groups(g)%channel(2,0:jmax))
+      groups(g)%channel = 0
+    end do
+    do i = 1, lab%GetNumberChannels()
+      associate(ch => lab%Chan(i))
+        g = 2*lab%one%GetIndex(ch%GetJ3(),ch%GetP3()) - merge(1,0,ch%GetP12()==1)
+        groups(g)%channel((ch%GetT()+1)/2,ch%GetJ12()) = i
+      end associate
+    end do
+    call group_triples(.true.)
+
+    ! Allow at least one complete bra per batch. Only the calling thread
+    ! writes, and its single stream write preserves the original order.
+    total_num = sum(jobs%length)
+    capacity = min(total_num,max(8_8*1024*1024,maxval(jobs%length)))
+    allocate(values(capacity))
+    if(output_bytes == 2) allocate(packed(capacity))
+    if(output_bytes == 8) allocate(widened(capacity))
+    open(newunit=wunit,file=f%val,form='unformatted',access='stream',status='replace',action='write')
+    first = 1
+    do while(first <= njobs)
+      n = 0
+      last = first-1
+      do i = first, njobs
+        if(n + jobs(i)%length > capacity) exit
+        jobs(i)%offset = n
+        n = n + jobs(i)%length
+        last = i
+      end do
+      !$omp parallel do schedule(dynamic,1) if(n > 65536)
+      do i = first, last
+        call pack_bra(jobs(i),groups(jobs(i)%group))
+      end do
+      !$omp end parallel do
+      select case(output_bytes)
+      case(2)
+        write(wunit) packed(1:n)
+      case(8)
+        write(wunit) widened(1:n)
+      case default
+        write(wunit) values(1:n)
+      end select
+      first = last+1
+    end do
+    close(wunit)
+    write(*,'(a,i13)') 'Number of three-body matrix elements is ', total_num
+  contains
+    subroutine group_triples(fill)
+      logical, intent(in) :: fill
+      integer :: a, b, c, k, j, p, q, h, ch, lo, hi, before, m, r, s, t
+      integer(8) :: counts(0:jmax,ng)
+
+      njobs = 0
+      nrow = 0
+      nidx = 0
+      counts = 0
+      do a = 1, sps%norbs
+        before = njobs
+        do b = 1, a
+          lo = abs(sps%orb(a)%j-sps%orb(b)%j)/2
+          hi = min(jmax,(sps%orb(a)%j+sps%orb(b)%j)/2)
+          if(lo > hi) cycle
+          p = mod(sps%orb(a)%l+sps%orb(b)%l,2)
+          do c = 1, sps%norbs
+            if(sps%orb(a)%e+sps%orb(c)%e > e2max) cycle
+            if(sps%orb(b)%e+sps%orb(c)%e > e2max) cycle
+            if(sps%orb(a)%e+sps%orb(b)%e+sps%orb(c)%e > e3max) cycle
+            h = 2*lab%one%GetIndex(sps%orb(c)%j,(-1)**sps%orb(c)%l)-1+p
+            m = nrow(h)+1
+            nrow(h) = m
+            k = nidx(h)-lo+1
+            nidx(h) = nidx(h)+hi-lo+1
+            if(fill) then
+              groups(h)%ket(m) = Triple(lo,hi,k)
+              counts(lo:hi,h) = counts(lo:hi,h)+5
+              ! Three row indices in the order (2T,t12)=(1,0),(1,1),(3,1).
+              ! Carry the exchange phase in the sign. Zero means forbidden.
+              q = sps%orb(c)%n
+              do j = lo, hi
+                groups(h)%idx(:,k+j) = 0
+                do r = 1, 3
+                  ch = groups(h)%channel(1+r/3,j)
+                  if(ch == 0) cycle
+                  t = min(r-1,1)
+                  associate(v => lab%Chan(ch))
+                    groups(h)%idx(r,k+j) = v%TNcAB2Index(t,q,a,b)*v%iphase(t,q,a,b)
+                  end associate
+                end do
+              end do
+            end if
+            ! The file enumerates the a+b cut on the bra only. Ket
+            ! placeholders above this cut must remain in the stream.
+            if(sps%orb(a)%e+sps%orb(b)%e > e2max) cycle
+            njobs = njobs+1
+            if(fill) jobs(njobs) = BraJob(h,m,0,0_8,0_8)
+          end do
+        end do
+        if(.not.fill) cycle
+        do s = before+1, njobs
+          h = jobs(s)%group
+          jobs(s)%last = nrow(h)
+          associate(row => groups(h)%ket(jobs(s)%row))
+            jobs(s)%length = sum(counts(row%lo:row%hi,h))
+          end associate
+        end do
+      end do
+    end subroutine group_triples
+
+    subroutine pack_bra(job, group)
+      type(BraJob), intent(in) :: job
+      type(KetGroup), intent(in) :: group
+      integer :: row, j, a, b, ch
+      integer(8) :: pos, k
+      type(my_real16) :: half
+
+      pos = job%offset
+      associate(x => group%ket(job%row))
+        do row = 1, job%last
+          associate(y => group%ket(row))
+            do j = max(x%lo,y%lo), min(x%hi,y%hi)
+              a = x%start+j
+              b = y%start+j
+              ch = group%channel(1,j)
+              associate(u => group%idx(:,a), v => group%idx(:,b))
+                values(pos+1) = element(ch,u(1),v(1))
+                values(pos+2) = element(ch,u(1),v(2))
+                values(pos+3) = element(ch,u(2),v(1))
+                values(pos+4) = element(ch,u(2),v(2))
+                values(pos+5) = element(group%channel(2,j),u(3),v(3))
+              end associate
+              pos = pos+5
+            end do
+          end associate
+        end do
+      end associate
+      if(pos /= job%offset+job%length) error stop 'Invalid NO2B stream block length'
+      if(output_bytes == 2) then
+        do k = job%offset+1, pos
+          half = values(k)
+          packed(k) = half%i16
+        end do
+      else if(output_bytes == 8) then
+        widened(job%offset+1:pos) = real(values(job%offset+1:pos),8)
+      end if
+    end subroutine pack_bra
+
+    real(4) function element(ch,a,b) result(v)
+      integer, intent(in) :: ch, a, b
+
+      v = 0.0
+      if(a == 0 .or. b == 0) return
+      v = this%MatCh(ch)%v(idx1d(abs(a),abs(b))) * real(sign(1,a)*sign(1,b))
+    end function element
+#else
     integer :: wunit = 25
     type(NO2BThreeBodyIsoSpace), pointer :: lab
     type(OrbitsIsospin), pointer :: sps
@@ -1085,12 +1274,7 @@ contains
     integer, parameter :: block_size = 1048576
     integer :: cntbf
     integer(8) :: total_num=0
-#if defined(single_precision)
-    real(4), allocatable :: v_buffer(:)
-    real(4) :: v123
-    integer(2), allocatable :: packed(:)
-    real(8), allocatable :: widened(:)
-#elif defined(half_precision)
+#ifdef half_precision
     integer(2), allocatable :: v_buffer(:)
     real(4) :: tmp
     type(my_real16) :: v123
@@ -1106,10 +1290,6 @@ contains
     e2max = lab%GetE2max()
     e3max = lab%GetE3max()
     allocate(v_buffer(block_size),matches(sps%norbs))
-#ifdef single_precision
-    if (output_bytes == 2) allocate(packed(block_size))
-    if (output_bytes == 8) allocate(widened(block_size))
-#endif
     total_num = 0; cntbf = 0
 
     do i1 = 1, sps%norbs
@@ -1203,25 +1383,9 @@ contains
   contains
     subroutine flush_block(n)
       integer, intent(in) :: n
-#ifdef single_precision
-      integer :: i
-      type(my_real16) :: half
-      ! Reuse the native half codec and preserve the headerless stream layout.
-      if (output_bytes == 2) then
-        do i = 1, n
-          half = v_buffer(i)
-          packed(i) = half%i16
-        end do
-        write(wunit) packed(1:n)
-        return
-      else if (output_bytes == 8) then
-        widened(1:n) = real(v_buffer(1:n),8)
-        write(wunit) widened(1:n)
-        return
-      end if
-#endif
       write(wunit) v_buffer(1:n)
     end subroutine flush_block
+#endif
   end subroutine write_three_body_NO2B_binary_stream
 
   subroutine read_three_body_NO2B_iso(this, f)

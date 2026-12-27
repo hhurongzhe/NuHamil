@@ -8,6 +8,12 @@
   private
 #ifdef single_precision
   integer, parameter :: tile_size = 512
+  type(matrix32), allocatable, private :: cache32(:)
+  type :: SplitShell
+    real(4), allocatable :: x(:,:)
+    integer, allocatable :: idx(:)
+    integer :: first(0:2)
+  end type SplitShell
   type :: LabTile
     integer, allocatable :: edge(:,:), idx(:,:,:,:), order(:)
     real(8), allocatable :: tm1(:,:), flab(:,:,:), ha(:), hb(:)
@@ -66,7 +72,7 @@
     real(8), allocatable :: cfp(:,:)
 #endif
 #ifdef single_precision
-    type(matrix32), allocatable :: shell(:)
+    type(SplitShell), allocatable :: shell(:)
     integer, allocatable :: start(:)
 #endif
   end type cfp_channel
@@ -708,11 +714,82 @@ contains
     end do
   end subroutine prepare_pair
 
+  ! Keep the NAS order within each pair isospin, omitting zero rows
+  ! from the projection. The FP64 CFP stored in the basis is untouched.
+  subroutine split_cfp(jac, n, tab)
+    type(ThreeBodyJacIsoChan), intent(in), target :: jac
+    integer, intent(in) :: n
+    type(SplitShell), intent(out) :: tab
+    type(NonAntisymmetrizedIsoQNs3), pointer :: nas
+    integer :: nn, na, i, t, k
+    nn = jac%cfp(n)%GetNumberNAStates()
+    na = jac%cfp(n)%GetNumberAStates()
+    allocate(tab%x(nn,na),tab%idx(nn))
+    k = 1
+    do t = 0, 1
+      tab%first(t) = k
+      do i = 1, nn
+        nas => jac%GetNAS(n,i)
+        if(nas%GetT12() /= t) cycle
+        tab%idx(k) = i
+        k = k+1
+      end do
+    end do
+    tab%first(2) = k
+    if(k /= nn+1) error stop 'Invalid CFP isospin partition'
+    do i = 1, na
+      tab%x(:,i) = real(jac%cfp(n)%m(i,tab%idx))
+    end do
+  end subroutine split_cfp
+
+  ! A single operator owns this read-only copy over its lab transformation.
+  ! Fall back to packing on demand above 1.5 GiB per rank.
+  subroutine prepare_v32(vjac)
+    type(ThreeBodyJacOpIso), intent(in) :: vjac
+    integer :: i, ierr_alloc, limit, ios
+    integer(8) :: n
+    character(32) :: env
+
+    if(allocated(cache32)) deallocate(cache32)
+    limit = 1536
+    call get_environment_variable('NUHAMIL_V32_CACHE_MIB', env, status=ios)
+    if(ios == 0 .and. len_trim(env) > 0) then
+      read(env,*,iostat=ios) limit
+      if(ios /= 0) limit = 1536
+    end if
+    if(limit <= 0) return
+    n = 0
+    do i = 1, size(jpt)
+      if(jpt(i)%start(ubound(jpt(i)%start,1)) <= 1) cycle
+      if(.not.allocated(vjac%MatCh(i,i)%m)) return
+      n = n + size(vjac%MatCh(i,i)%m,kind=8)
+    end do
+    if(n > min(limit,1536)*262144_8) return
+    allocate(cache32(size(jpt)), stat=ierr_alloc)
+    if(ierr_alloc /= 0) return
+    do i = 1, size(jpt)
+      if(jpt(i)%start(ubound(jpt(i)%start,1)) <= 1) cycle
+      associate(v => vjac%MatCh(i,i)%m)
+        allocate(cache32(i)%x(size(v,1),size(v,2)),stat=ierr_alloc)
+        if(ierr_alloc /= 0) then
+          deallocate(cache32)
+          return
+        end if
+      end associate
+    end do
+    !$omp parallel do schedule(dynamic)
+    do i = 1, size(jpt)
+      if(.not.allocated(cache32(i)%x)) cycle
+      cache32(i)%x(:,:) = real(vjac%MatCh(i,i)%m)
+    end do
+    !$omp end parallel do
+  end subroutine prepare_v32
+
   subroutine pair_column(tile, m, col, jab, Ncm, Lcm, n12, l12, s12, j12, t12, n3, l3, j3, jrel, J)
     use MyLibrary, only: hat
     type(LabTile), intent(in) :: tile
     integer, intent(in) :: m, jab, Ncm, Lcm, n12, l12, s12, j12, t12, n3, l3, j3, jrel, J
-    real(4), intent(out) :: col(m)
+    real(4), intent(out) :: col(*)
     integer :: lab, lit, lit_min, lit_max, LLam_min, LLam_max, LLam, lam_min, lam_max, lam
     integer :: lo, hi, lc, jc, limit, nc, maxnc, k, idx, ld
     real(8) :: r(m), flit, fLLam, flam, ls, tmp
@@ -721,10 +798,10 @@ contains
 
     lc = tile%q(8,1)
     jc = tile%q(9,1)
-    col = 0.0
     lo = tile%edge(0,t12)
     hi = tile%edge(ubound(tile%edge,1),t12)-1
     if(lo > hi) return
+    col(1:hi-lo+1) = 0.0
     ld = 2*Ncm+Lcm+2*n3+l3-lc
     if(ld < 2*tile%q(7,lo)+abs(jab-j12)) return
     r(lo:hi) = 0.d0
@@ -775,11 +852,10 @@ contains
         end do
       end do
     end do
-    col(tile%order(lo:hi)) = real(r(lo:hi) * tile%ha(lo:hi) * tile%hb(lo:hi) * hat(jc) * hat(2*jab) * hat(2*s12) * &
+    col(1:hi-lo+1) = real(r(lo:hi) * tile%ha(lo:hi) * tile%hb(lo:hi) * hat(jc) * hat(2*jab) * hat(2*s12) * &
         & hat(2*j12) * hat(j3) * hat(jrel) * (-1.d0)**(s12+l12+1+j12+lc+l3+(jc+J)/2))
   end subroutine pair_column
 
-  ! Form only the T block allowed by E_lab = N + 2*Ncm + Lcm.
   subroutine make_no2b_block(this, k, tile, t)
     class(TransJac2LabChanIsospinNO2BSingle), intent(in) :: this
     integer, intent(in) :: k
@@ -788,7 +864,8 @@ contains
     type(ThreeBodyJacIsoChan), pointer :: jac
     type(NonAntisymmetrizedIsoQNs3), pointer :: nas
     integer :: n, ch, ncm, lcm, i, m, nn, na
-    real(4), allocatable :: raw(:,:)
+    integer :: it, lo, hi, ii, mm, nn_tot, jrel, jab, jl
+    real(4), allocatable :: raw(:,:), proj(:,:)
 
     ch = this%JacobiChannel(k)
     ncm = this%Ncm(k)
@@ -798,19 +875,41 @@ contains
     if(.not.allocated(jpt(ch)%shell(n)%x)) return
     jac => this%SpJac%GetChannel(ch)
     m = size(tile%row)
-    nn = size(jpt(ch)%shell(n)%x,1)
-    na = size(jpt(ch)%shell(n)%x,2)
-    allocate(raw(m,nn), t%x(m,na))
-    do i = 1, nn
-      nas => jac%GetNAS(n,i)
-      call pair_column(tile, m, raw(:,i), this%GetJ12(), ncm, lcm, &
-          & nas%GetN12(), nas%GetL12(), nas%GetS12(), nas%GetJ12(), nas%GetT12(), &
-          & nas%GetN3(), nas%GetL3(), nas%GetJ3(), jac%GetJ(), this%GetJ())
-    end do
-    call sgemm('N','N',m,na,nn,1.0,raw,m,jpt(ch)%shell(n)%x,nn,0.0,t%x,m)
+    jab = this%GetJ12()
+    jrel = jac%GetJ()
+    jl = this%GetJ()
+    associate(tab => jpt(ch)%shell(n))
+      nn_tot = size(tab%x,1)
+      na = size(tab%x,2)
+      allocate(t%x(m,na),proj(m,na))
+      do it = 0, 1
+        lo = tile%edge(0,it)
+        hi = tile%edge(ubound(tile%edge,1),it)-1
+        if(hi < lo) cycle
+        ii = tab%first(it)
+        nn = tab%first(it+1)-ii
+        if(nn <= 0) then
+          proj(lo:hi,:) = 0.0
+          cycle
+        end if
+        mm = hi-lo+1
+        allocate(raw(mm,nn))
+        do i = 1, nn
+          nas => jac%GetNAS(n,tab%idx(ii+i-1))
+          call pair_column(tile, m, raw(:,i), jab, ncm, lcm, &
+              & nas%GetN12(), nas%GetL12(), nas%GetS12(), nas%GetJ12(), it, &
+              & nas%GetN3(), nas%GetL3(), nas%GetJ3(), jrel, jl)
+        end do
+        call sgemm('N','N',mm,na,nn,1.0,raw,mm,tab%x(ii,1),nn_tot,0.0,proj(lo,1),m)
+        deallocate(raw)
+      end do
+      do i = 1, na
+        t%x(tile%order,i) = proj(:,i)
+      end do
+    end associate
   end subroutine make_no2b_block
 
-  ! Limit resident T storage to about 128 MiB, or one subchannel if larger.
+  ! Limit resident T storage to about 512 MiB, or one subchannel if larger.
   ! Every strip owns its lower-triangle entries for the current batch.
   ! No global nl x nl scratch is needed.
   subroutine contract_no2b(this, vjac, result)
@@ -819,7 +918,7 @@ contains
     real(4), intent(out) :: result(:)
     ! Reuse one projected panel across up to six tiles of the same energy.
     ! Split the free lab index so every lower-triangle element has one owner.
-    integer, parameter :: nket = 6, width = 256, quantum = 128
+    integer, parameter :: nket = 6, width = 512, quantum = 128
     type :: Strip
       integer :: u, w, last_w, row, m, flip
       integer(8) :: cost
@@ -834,7 +933,7 @@ contains
     integer :: njobs, job
     type(matrix32), allocatable :: t(:,:)
     type(sys) :: s
-    integer(8), parameter :: max_elements = 32_8*1024*1024
+    integer(8), parameter :: max_elements = 128_8*1024*1024
     integer(8) :: total, extra
     integer :: first, last, k, a, ch, n, nt, workers
     real(8) :: time
@@ -850,7 +949,7 @@ contains
     do while(first <= this%NumberChannels)
       total = 0
       last = first-1
-      do k = first, min(first+31,this%NumberChannels)
+      do k = first, min(first+127,this%NumberChannels)
         ch = this%JacobiChannel(k)
         extra = 0
         do a = 1, nt
@@ -1026,29 +1125,41 @@ contains
         ib = jpt(channel)%start(this%tiles(w)%energy-ec)
         na = size(t(u,l)%x,2)
         nb = size(t(w,l)%x,2)
-        if(allocated(buf%packed)) then
-          if(size(buf%packed) < na*min(width,nb)) deallocate(buf%packed)
+        if(.not.allocated(cache32)) then
+          if(allocated(buf%packed)) then
+            if(size(buf%packed) < na*min(width,nb)) deallocate(buf%packed)
+          end if
+          if(.not.allocated(buf%packed)) allocate(buf%packed(na*min(width,nb)))
         end if
-        if(.not.allocated(buf%packed)) allocate(buf%packed(na*min(width,nb)))
         if(allocated(buf%tmp)) then
           if(size(buf%tmp,1) < m) deallocate(buf%tmp)
         end if
         if(.not.allocated(buf%tmp)) allocate(buf%tmp(m,width))
         do off = 0, nb-1, width
           n = min(width,nb-off)
-          if(task%flip == 0) then
-            do j = 1, n
-              buf%packed(1+na*(j-1):na*j) = real(vjac%MatCh(channel,channel)%m(ia:ia+na-1,ib+off+j-1))
-            end do
-            call sgemm('N','N',m,n,na,1.0,t(u,l)%x(task%row,1),ld,buf%packed,na, &
-                & 0.0,buf%tmp,size(buf%tmp,1))
+          if(allocated(cache32)) then
+            if(task%flip == 0) then
+              call sgemm('N','N',m,n,na,1.0,t(u,l)%x(task%row,1),ld, &
+                  & cache32(channel)%x(ia,ib+off),size(cache32(channel)%x,1),0.0,buf%tmp,size(buf%tmp,1))
+            else
+              call sgemm('N','T',m,n,na,1.0,t(u,l)%x(task%row,1),ld, &
+                  & cache32(channel)%x(ib+off,ia),size(cache32(channel)%x,1),0.0,buf%tmp,size(buf%tmp,1))
+            end if
           else
-            ! (T_w V_wu T_u^T)^T = T_u V_wu^T T_w^T. Do not substitute V_uw.
-            do j = 1, na
-              buf%packed(1+n*(j-1):n*j) = real(vjac%MatCh(channel,channel)%m(ib+off:ib+off+n-1,ia+j-1))
-            end do
-            call sgemm('N','T',m,n,na,1.0,t(u,l)%x(task%row,1),ld,buf%packed,n, &
-                & 0.0,buf%tmp,size(buf%tmp,1))
+            if(task%flip == 0) then
+              do j = 1, n
+                buf%packed(1+na*(j-1):na*j) = real(vjac%MatCh(channel,channel)%m(ia:ia+na-1,ib+off+j-1))
+              end do
+              call sgemm('N','N',m,n,na,1.0,t(u,l)%x(task%row,1),ld,buf%packed,na, &
+                  & 0.0,buf%tmp,size(buf%tmp,1))
+            else
+              ! (T_w V_wu T_u^T)^T = T_u V_wu^T T_w^T. Do not substitute V_uw.
+              do j = 1, na
+                buf%packed(1+n*(j-1):n*j) = real(vjac%MatCh(channel,channel)%m(ib+off:ib+off+n-1,ia+j-1))
+              end do
+              call sgemm('N','T',m,n,na,1.0,t(u,l)%x(task%row,1),ld,buf%packed,n, &
+                  & 0.0,buf%tmp,size(buf%tmp,1))
+            end if
           end if
           do p = 1, nout
             z = ids(p)
@@ -1090,7 +1201,12 @@ contains
   end subroutine contract_no2b
 #endif
 
+#ifdef single_precision
+  subroutine store_couplings(this, jac, Nmax, scalar_only, vjac)
+    type(ThreeBodyJacOpIso), optional, intent(in) :: vjac
+#else
   subroutine store_couplings(this, jac, Nmax, scalar_only)
+#endif
     class(MACRO_ADD_SUFX(TransJac2LabChanIsospinNO2B)), intent(inout) :: this
     logical, optional, intent(in) :: scalar_only
     type(ThreeBodyJacIsoSpace), intent(in) :: jac
@@ -1120,10 +1236,11 @@ contains
           call shell_offsets(channel, n, jpt(ch)%start)
           do i = 0, n
             if(channel%cfp(i)%GetNumberAStates() == 0) cycle
-            jpt(ch)%shell(i)%x = real(transpose(channel%cfp(i)%m))
+            call split_cfp(channel, i, jpt(ch)%shell(i))
           end do
         end associate
       end do
+      if(present(vjac)) call prepare_v32(vjac)
       return
     end if
 #endif
@@ -1148,6 +1265,9 @@ contains
   subroutine release_couplings(this)
     class(MACRO_ADD_SUFX(TransJac2LabChanIsospinNO2B)), intent(in) :: this
     integer :: ch
+#ifdef single_precision
+    if(allocated(cache32)) deallocate(cache32)
+#endif
     call tmbk_2%fin()
     call tmbk_1%fin()
     call ls2j_2%fin()

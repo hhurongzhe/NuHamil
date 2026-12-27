@@ -645,9 +645,7 @@ contains
       integer, intent(in) :: ich
       type(ThreeBodyJacIsoChan) :: jac
       type(sys) :: s
-      type(ThreeBodyJacOpChanIso) :: U
-      type(NNNForceIsospin) :: v3
-      type(str) :: f, fv, fut
+      type(str) :: f
       integer :: wunit = 21, runit = 22, Nmax
 
       Nmax = GetRampNmax(jpt(1,ich), params%ramp)
@@ -673,31 +671,7 @@ contains
       call jac%readf(params%hw,runit,Nmax)
       close(runit)
 
-      if(jac%GetNumberNAStates() < 1 .or. jac%GetNumberAStates() < 1) then
-        call jac%fin()
-        return
-      end if
-
-      if(params%NN_only) then
-        call jac%fin()
-        write(*,'(a)') 'To calculate the 3BME, turn NN_only to .false.'
-        return
-      end if
-
-      fv = u%GetFileName(jac,params%hw,s%str("NNNint"),params,params%lambda)
-      fut= u%GetFileName(jac,params%hw,s%str("UT"),params,params%lambda)
-
-      if(s%isfile(fv) .and. s%isfile(fut)) then
-        call jac%fin()
-        return
-      end if
-
-      call v3%InitNNNForce(jac)
-      call U%init(jac,jac,s%str("UT"))
-      call v3%SetNNNForce(U, params)
-
-      call v3%fin()
-      call U%fin()
+      call cache_nnn_force(jac, params)
       call jac%fin()
     end subroutine calc_each_channel
   end subroutine calc_3body_files

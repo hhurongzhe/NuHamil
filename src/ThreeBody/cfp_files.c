@@ -3,7 +3,7 @@
 #include <string.h>
 
 /* A CFP is shared by all interactions and frequencies of one J,p,T,Nmax.
-   Look for both the old and current Jacobi operator naming conventions. */
+   A bare interaction has no transformation associated with its CFP. */
 int nuhamil_has_jacobi_op(const char *dir, const char *channel)
 {
     DIR *ops = opendir(dir);
@@ -14,6 +14,7 @@ int nuhamil_has_jacobi_op(const char *dir, const char *channel)
     while ((entry = readdir(ops))) {
         const char *s = entry->d_name;
         size_t n = strlen(s);
+        if (!strncmp(s, "UT_", 3) && strstr(s, "_bare_hw")) continue;
         if (n > 4 && !strcmp(s+n-4, ".bin") &&
             (strstr(s, "NNN-full_") || strstr(s, "NNN-ind_")) &&
             strstr(s, channel)) {

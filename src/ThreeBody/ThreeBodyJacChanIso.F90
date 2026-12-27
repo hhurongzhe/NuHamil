@@ -34,7 +34,8 @@ module ThreeBodyJacChanIso
   private :: set_jacobi_nas
   private :: get_dim_as
   private :: set_cfp, require_no_orphan_ops
-  public :: canonicalize_cfp
+  private :: fill_antisymmetrizer, cfp_dsyevd
+  public :: canonicalize_cfp, read_cache_shape
   private :: anti_op_isospin_wrap
   private :: anti_op_isospin
   private :: GetFileNameThreeBodyJacIsoChan
@@ -570,49 +571,179 @@ contains
     deallocate(diag)
   end function get_dim_as
 
+  ! set_jacobi_nas groups states by (n12,l12,n3,l3). The HO bracket depends
+  ! on this tuple on each side and on lambda, but not on the spin couplings.
+  subroutine fill_antisymmetrizer(this, j, t, mat)
+    use MyLibrary, only: gmosh
+    class(NmaxChannelIso3), intent(in) :: this
+    integer, intent(in) :: j, t
+    real(8), intent(out) :: mat(:,:)
+    type :: Orbit
+      integer :: n12, l12, n3, l3, s12, t12
+    end type Orbit
+    type(Orbit), allocatable :: x(:)
+    integer, allocatable :: first(:)
+    real(8), allocatable :: root(:,:,:), angular(:,:,:)
+    real(8) :: factor(0:1,0:1), spin6(0:1,0:1,1:3), iso6(0:1,0:1)
+    real(8) :: bracket(0:(j+3)/2), ex
+    integer :: i, n, g, h, ngroup, j12, j3, l, s, lo, hi, a, b, ia, ib, lmax
+    logical :: new_group
+
+    n = this%n_states_nas
+    lmax = (j+3)/2
+    allocate(first(n+1), x(n), root(0:lmax,1:3,n), angular(0:lmax,1:3,n))
+    ngroup = 0
+    do i = 1, n
+      associate(q => this%NAS(i))
+        x(i) = Orbit(q%GetN12(),q%GetL12(),q%GetN3(),q%GetL3(),q%GetS12(),q%GetT12())
+        j12 = q%GetJ12()
+        j3 = q%GetJ3()
+      end associate
+      new_group = .true.
+      if(i > 1) then
+        new_group = x(i)%n12 /= x(i-1)%n12 .or. x(i)%n3 /= x(i-1)%n3 .or. &
+            & x(i)%l12 /= x(i-1)%l12 .or. x(i)%l3 /= x(i-1)%l3
+      end if
+      if(new_group) then
+        ngroup = ngroup + 1
+        first(ngroup) = i
+      end if
+      do s = 1, 2*x(i)%s12+1, 2
+        lo = max(abs(x(i)%l12-x(i)%l3), abs(j-s)/2)
+        hi = min(x(i)%l12+x(i)%l3, (j+s)/2)
+        do l = lo, hi
+          root(l,s,i) = dsqrt(dble(2*j12+1)*dble(j3+1)*dble(2*l+1)*dble(s+1))
+          angular(l,s,i) = ninejs%get(1,j3,2*x(i)%l3,s,j,2*l,2*x(i)%s12,2*j12,2*x(i)%l12)
+        end do
+      end do
+    end do
+    first(ngroup+1) = n+1
+    do a = 0, 1
+      do b = 0, 1
+        factor(a,b) = dsqrt(dble(2*a+1)*dble(2*b+1))
+        iso6(a,b) = sixjs%get(1,1,2*a,1,t,2*b)
+        do s = 1, min(2*a+1,2*b+1), 2
+          spin6(a,b,s) = sixjs%get(1,1,2*a,1,s,2*b)
+        end do
+      end do
+    end do
+
+    !$omp parallel do schedule(dynamic,1) private(h,ia,ib,a,b,s,l,lo,hi,ex,bracket)
+    do g = 1, ngroup
+      ia = first(g)
+      do h = 1, g
+        ib = first(h)
+        lo = max(abs(x(ia)%l12-x(ia)%l3), abs(x(ib)%l12-x(ib)%l3))
+        hi = min(x(ia)%l12+x(ia)%l3, x(ib)%l12+x(ib)%l3)
+        do l = max(lo,(j-3)/2), min(hi,lmax)
+          bracket(l) = gmosh(x(ia)%n12,x(ia)%l12,x(ia)%n3,x(ia)%l3, &
+              & x(ib)%n12,x(ib)%l12,x(ib)%n3,x(ib)%l3,l,1.d0/3.d0)
+        end do
+        do a = ia, first(g+1)-1
+          do b = ib, min(a,first(h+1)-1)
+            ex = 0.d0
+            do s = 1, min(2*x(a)%s12+1,2*x(b)%s12+1), 2
+              do l = max(lo,abs(j-s)/2), min(hi,(j+s)/2)
+                ex = ex + root(l,s,a)*root(l,s,b)*angular(l,s,a)*angular(l,s,b) * &
+                    & factor(x(a)%s12,x(b)%s12)*spin6(x(a)%s12,x(b)%s12,s)*bracket(l)
+              end do
+            end do
+            ex = ex * (-1.d0)**(x(a)%s12+x(a)%t12+x(b)%s12+x(b)%t12) * &
+                & factor(x(a)%t12,x(b)%t12)*iso6(x(a)%t12,x(b)%t12)
+            if(a == b) then
+              mat(a,b) = (1.d0 - 2.d0*ex) / 3.d0
+            else
+              mat(a,b) = -2.d0*ex / 3.d0
+              mat(b,a) = mat(a,b)
+            end if
+          end do
+        end do
+      end do
+    end do
+    !$omp end parallel do
+  end subroutine fill_antisymmetrizer
+
+  ! Use the full eigensystem. Limit only the extra DSYEVD workspace per
+  ! solver, in MiB. Set NUHAMIL_CFP_WORK_MIB=0 to use the original DSYEV.
+  logical function cfp_dsyevd(sol, A) result(ok)
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    type(EigenSolSymD), intent(inout) :: sol
+    type(DMat), intent(in) :: A
+    integer(4) :: i, n, info, lw, li, iq(1)
+    integer(4), allocatable :: iwork(:)
+    real(8), allocatable :: work(:)
+    real(8) :: query(1)
+    integer(8) :: limit, min_work
+    integer :: ios
+    character(32) :: value
+
+    ok = .false.
+    n = size(A%m, 1, kind=4)
+    ! LAPACK uses 32-bit workspace lengths even on 64-bit systems.
+    min_work = 1_8 + 6_8*n + 2_8*n*n
+    if(n < 2 .or. min_work > huge(1_4)) return
+    limit = 4096_8
+    call get_environment_variable('NUHAMIL_CFP_WORK_MIB', value, status=ios)
+    if(ios == 0) then
+      if(len_trim(value) == 0 .or. verify(trim(value),'0123456789') /= 0) return
+      read(value,*,iostat=ios) limit
+      if(ios /= 0) return
+    else if(ios == -1) then
+      return
+    end if
+    limit = min(limit, int(huge(1_4),8)) * 1024_8**2
+    if(8_8*min_work + 4_8*(3_8+5_8*n) > limit) return
+
+    call dsyevd('V','U',n,sol%vec%m,n,sol%eig%v,query,-1_4,iq,-1_4,info)
+    if(info /= 0) return
+    if(.not. ieee_is_finite(query(1))) return
+    if(query(1) < min_work .or. query(1) > huge(1_4) .or. iq(1) < 3+5*n) return
+    lw = ceiling(query(1),kind=4)
+    li = iq(1)
+    if(8_8*lw + 4_8*li > limit) return
+    allocate(work(lw), iwork(li), stat=ios)
+    if(ios /= 0) return
+    sol%vec%m = A%m
+    call dsyevd('V','U',n,sol%vec%m,n,sol%eig%v,work,lw,iwork,li,info)
+    if(info /= 0) return
+    do i = 1, n
+      if(sol%vec%m(1,i) < 0.d0) sol%vec%m(:,i) = -sol%vec%m(:,i)
+    end do
+    ok = .true.
+  end function cfp_dsyevd
+
   subroutine set_cfp(this, j, t)
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-    use MyLibrary, only: triag
-    use LinAlgLib
-    class(NmaxChannelIso3), intent(inout), target :: this
+    class(NmaxChannelIso3), intent(inout) :: this
     integer, intent(in) :: j, t
-    type(NonAntisymmetrizedIsoQNs3), pointer :: nas1, nas2
-    integer :: bra, ket, i, k, ii
-    real(8) :: anti
+    integer :: i, k
+    logical :: used_dsyevd
     type(DMat) :: A
     type(EigenSolSymD) :: sol
 
     call A%ini(this%n_states_nas, this%n_states_nas)
-    !$omp parallel
-    !$omp do private(bra, nas1, ket, nas2, anti) schedule(dynamic,12)
-    do bra = 1, this%n_states_nas
-      nas1 => this%NAS(bra)
-      do ket = 1, bra
-        nas2 => this%NAS(ket)
-        anti = anti_op_isospin_wrap(nas1, nas2, j, t)
-        A%m(bra,ket) = anti
-        A%m(ket,bra) = anti
-      end do
-    end do
-    !$omp end do
-    !$omp end parallel
+    call fill_antisymmetrizer(this, j, t, A%m)
     call sol%init(A)
-    call sol%DiagSym(A)
-    k = 0
-    i = 0
-    do ii = 1, this%n_states_nas
-      if(.not.ieee_is_finite(sol%eig%v(ii))) error stop 'Non-finite antisymmetrizer eigenvalue'
-      if(abs(1.d0 - sol%eig%v(ii)) < 1.d-2) then
-        k = k + 1
-        if(k > this%n_states_as) error stop 'CFP rank exceeds trace of antisymmetrizer'
-        this%m(k,:) = sol%vec%m(:,ii)
-      else
-        if(abs(sol%eig%v(ii)) > 1.d-2) then
-          i = i + 1
+    used_dsyevd = cfp_dsyevd(sol,A)
+    do
+      ! DiagSym copies the original A, including after a failed DSYEVD.
+      if(.not. used_dsyevd) call sol%DiagSym(A)
+      k = 0
+      do i = 1, this%n_states_nas
+        if(.not. ieee_is_finite(sol%eig%v(i))) exit
+        if(abs(1.d0-sol%eig%v(i)) < 1.d-2) then
+          k = k+1
+          if(k > this%n_states_as) exit
+          if(.not. all(ieee_is_finite(sol%vec%m(:,i)))) exit
+          this%m(k,:) = sol%vec%m(:,i)
+        else if(abs(sol%eig%v(i)) > 1.d-2) then
+          exit
         end if
-      end if
+      end do
+      if(i > this%n_states_nas .and. k == this%n_states_as) exit
+      if(.not. used_dsyevd) error stop 'Invalid antisymmetrizer spectrum, eigenvectors or rank'
+      used_dsyevd = .false.
     end do
-    if(i /= 0 .or. k /= this%n_states_as) error stop 'Invalid antisymmetrizer spectrum or rank'
     call sol%fin()
     call A%fin()
     call canonicalize_cfp(this%m)
@@ -829,6 +960,38 @@ contains
     end do
     call timer%Add(sy%str('Write to file'), omp_get_wtime() - ti)
   end subroutine WriteThreeBodyJacIsoChan
+
+  ! Fill a temporary descriptor for GetFileName without loading CFP matrices.
+  ! This is not a basis. The retained space must come from the same CFP file.
+  subroutine read_cache_shape(desc, f, j, p, t, nmax, retained)
+    type(ThreeBodyJacIsoChan), intent(out) :: desc
+    type(str), intent(in) :: f
+    integer, intent(in) :: j, p, t, nmax
+    type(ThreeBodyJacIsoChan), optional, intent(in) :: retained
+    integer :: u, e, id, ns, na
+    integer(8) :: offset, length
+
+    open(newunit=u, file=f%val, status='old', action='read', access='stream', form='unformatted')
+    read(u) desc%j, desc%p, desc%t, desc%Nmax
+    if(any([desc%j,desc%p,desc%t,desc%Nmax] /= [j,p,t,nmax])) error stop 'Wrong CFP header'
+    inquire(unit=u, size=length, pos=offset)
+    do e = 0, nmax
+      read(u,pos=offset) ns, na, id
+      if(e /= id .or. na < 0 .or. ns < na) error stop 'Invalid CFP dimensions'
+      inquire(unit=u, pos=offset)
+      if(ns > (length-offset+1)/(32_8+8_8*na)) error stop 'Short CFP file'
+      offset = offset + ns*(32_8+8_8*na)
+      desc%n_states_nas = desc%n_states_nas + ns
+      desc%n_states_as = desc%n_states_as + na
+      if(present(retained)) then
+        if(e > retained%GetNmax()) cycle
+        if(na /= retained%cfp(e)%GetNumberAStates()) error stop 'CFP AS dimension mismatch'
+        if(ns /= retained%cfp(e)%GetNumberNAStates()) error stop 'CFP NAS dimension mismatch'
+      end if
+    end do
+    close(u)
+    if(length /= offset-1) error stop 'Wrong CFP file size'
+  end subroutine read_cache_shape
 
   subroutine ReadThreeBodyJacIsoChan(this, hw, iunit, Nmax)
     use Profiler, only: timer

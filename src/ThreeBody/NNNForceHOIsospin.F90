@@ -16,41 +16,88 @@ contains
 
   subroutine InitNNNForce(this,jacobi_ch)
     class(NNNForceIsospin), intent(inout) :: this
-    type(ThreeBodyJacIsoChan), intent(in) :: jacobi_ch
+    type(ThreeBodyJacIsoChan), target, intent(in) :: jacobi_ch
     type(sys) :: s
     call this%init(jacobi_ch, jacobi_ch, s%str('NNNint'))
     this%is_init = .true.
   end subroutine InitNNNForce
 
-  subroutine SetNNNForce(this,U, params)
+  ! Only evolved interactions need a transformation on disk.
+  logical function nnn_force_cached(jac, params, fv, fut)
+    use NuHamilInput, only: InputParameters
+    type(ThreeBodyJacIsoChan), intent(in) :: jac
+    type(InputParameters), intent(in) :: params
+    type(str), optional, intent(out) :: fv, fut
+    type(ThreeBodyJacOpChanIso) :: op
+    type(str) :: f
+    type(sys) :: s
+
+    f = op%GetFileName(jac,params%hw,s%str('NNNint'),params,params%lambda)
+    if(present(fv)) fv = f
+    nnn_force_cached = s%isfile(f)
+    if(params%renorm%val == 'bare') return
+
+    f = op%GetFileName(jac,params%hw,s%str('UT'),params,params%lambda)
+    if(present(fut)) fut = f
+    nnn_force_cached = nnn_force_cached .and. s%isfile(f)
+  end function nnn_force_cached
+
+  subroutine cache_nnn_force(jac, params)
+    use NuHamilInput, only: InputParameters
+    type(ThreeBodyJacIsoChan), target, intent(in) :: jac
+    type(InputParameters), intent(in) :: params
+    type(NNNForceIsospin) :: v3
+    type(ThreeBodyJacOpChanIso) :: U
+    type(sys) :: s
+
+    if(jac%GetNumberNAStates() < 1 .or. jac%GetNumberAStates() < 1) return
+    if(params%NN_only) then
+      write(*,'(a)') 'To calculate the 3BME, turn NN_only to .false.'
+      return
+    end if
+    if(nnn_force_cached(jac, params)) return
+
+    call v3%InitNNNForce(jac)
+    if(params%renorm%val == 'bare') then
+      call v3%SetNNNForce(params=params)
+    else
+      call U%init(jac,jac,s%str('UT'))
+      call v3%SetNNNForce(U, params)
+      call U%fin()
+    end if
+    call v3%fin()
+  end subroutine cache_nnn_force
+
+  subroutine SetNNNForce(this, U, params)
     use NuHamilInput, only: InputParameters
     class(NNNForceIsospin), intent(inout) :: this
-    type(ThreeBodyJacOpChanIso), intent(inout) :: U
+    type(ThreeBodyJacOpChanIso), optional, intent(inout) :: U
     type(InputParameters), intent(in) :: params
     type(ThreeBodyJacIsoChan), pointer :: jac
     type(str) :: fv, fut
     integer :: wunit = 300, runit = 301
     type(sys) :: s
-
-    jac => this%jacobi_ch_ket
+    logical :: bare
 
     if(.not. this%is_init) then
       write(*,*) "Initialize 'this' before calling SetNNNForce: NNNForceHOIsospin.F90"
       return
     end if
-
-    if(.not. U%is_init) then
-      write(*,*) "Initialize 'U' before calling SetNNNForce: NNNForceHOIsospin.F90"
-      return
+    jac => this%jacobi_ch_ket
+    bare = params%renorm%val == 'bare'
+    if(present(U)) then
+      if(.not. U%is_init) error stop "Initialize U before calling SetNNNForce"
+      if(bare) call U%eye(jac%GetNumberAStates())
+    else if(.not. bare) then
+      error stop "SetNNNForce requires U for an evolved interaction"
     end if
-    fv =  U%GetFileName(jac,params%hw,s%str('NNNint'),params,params%lambda)
-    fut = U%GetFileName(jac,params%hw,s%str('UT'),params,params%lambda)
 
-    if(s%isfile(fv) .and. s%isfile(fut)) then
+    if(nnn_force_cached(jac, params, fv, fut)) then
       open(runit,file=fv%val,status='old',form='unformatted',access='stream')
       call this%readf(jac,runit,jac%GetNmax(),params%hw,&
           & params%hw_target,params%hw_conversion)
       close(runit)
+      if(bare) return
 
       open(runit,file=fut%val,status='old',form='unformatted',access='stream')
       call U%readf(jac,runit,jac%GetNmax(),params%hw,&
@@ -59,10 +106,8 @@ contains
       return
     end if
 
-    if(params%renorm%val == 'bare') then
+    if(bare) then
       ! Avoid subtracting a rounded NN cache from the in-memory interaction.
-      ! Reset both outputs even if the caller reuses an initialized channel.
-      call U%eye(jac%GetNumberAStates())
       this%m = 0.d0
       if(params%genuine_3bf .and. jac%GetJ() <= params%j3max_initial_3nf) then
         call set_genuine_three_body_interaction(this, params)
@@ -70,13 +115,14 @@ contains
     else
       call set_nnn_force_ho_isospin(this,U, params)
     end if
-    if(.not.s%isfile(fv)) then
+    if(.not. s%isfile(fv)) then
       open(wunit,file=fv%val,status='new',form='unformatted',access='stream')
       call this%writef(wunit)
       close(wunit)
     end if
+    if(bare) return
 
-    if(.not.s%isfile(fut)) then
+    if(.not. s%isfile(fut)) then
       open(wunit,file=fut%val,status='new',form='unformatted',access='stream')
       call U%writef(wunit)
       close(wunit)
@@ -371,6 +417,24 @@ contains
         & params%Ngrid_3nf, params%J12max, params%save_3nf_before_lec, &
         & params%j3max_initial_3nf, params%path_to_tmp_dir, params%path_to_Hebeler_files, &
         & params%Hebeler_fn_head, params%Hebeler_fn_tails)
+    call project_by_shell(this, jac, work)
+    call work%fin()
+
+    select case(params%Regulator%val)
+    case("LNL","lnl",'local-non-local',"Local-Non-Local")
+      call multiply_non_local_regulator_hospace(this%DMat, this%jacobi_ch_ket, params, verbose)
+    case default
+    end select
+  end subroutine set_nnn_interaction_chEFT_n2lo
+
+  subroutine project_by_shell(this, jac, work)
+    class(NNNForceIsospin), intent(inout) :: this
+    type(ThreeBodyJacIsoChan), intent(in) :: jac
+    type(DMat), intent(in) :: work
+    integer :: north, nphys
+
+    north = jac%GetNumberAStates()
+    nphys = jac%GetNumberNAStates()
     ! The stored CFP blocks have AS rows and NAS columns. Compute
     ! (C^T V) C without constructing the full block-diagonal matrix.
     block
@@ -407,14 +471,7 @@ contains
       end do
       !$omp end parallel do
     end block
-    call work%fin()
-
-    select case(params%Regulator%val)
-    case("LNL","lnl",'local-non-local',"Local-Non-Local")
-      call multiply_non_local_regulator_hospace(this%DMat, this%jacobi_ch_ket, params, verbose)
-    case default
-    end select
-  end subroutine set_nnn_interaction_chEFT_n2lo
+  end subroutine project_by_shell
 
   subroutine set_nnn_interaction_chEFT_n3lo(this, params, verbose)
     use NuHamilInput, only: InputParameters
@@ -422,7 +479,7 @@ contains
     type(InputParameters), intent(in) :: params
     logical, intent(in), optional :: verbose
     type(ThreeBodyJacIsoChan), pointer :: jac
-    type(DMat) :: cfp, work
+    type(DMat) :: work
     real(8) :: LECs(8)
     integer :: north, nphys
 
@@ -432,14 +489,12 @@ contains
     nphys = jac%GetNumberNAStates()
     if(north < 1 .or. nphys < 1) return
     call work%zeros(nphys,nphys)
-    cfp = jac%GetCFPMat()
     call set_nnn_int_chEFT_n3lo_isospin(work, jac, LECs, params%Regulator, &
         & params%RegulatorPower, params%Lambda_3nf_local, params%Lambda_3nf_nonlocal, &
         & params%Ngrid_3nf, params%J12max, params%save_3nf_before_lec, &
         & params%j3max_initial_3nf, params%path_to_tmp_dir, params%path_to_Hebeler_files)
-    this%DMat = cfp%T() * work * cfp
+    call project_by_shell(this, jac, work)
     call work%fin()
-    call cfp%fin()
   end subroutine set_nnn_interaction_chEFT_n3lo
 
   subroutine multiply_non_local_regulator_hospace(this, jac, params, verbose)
@@ -947,6 +1002,7 @@ contains
   subroutine set_nnn_int_ChEFT_n2lo_nonlocal_from_hdf5(v, jac, &
       & LECs, Regulator, RegulatorPower, J12max, Lambda, NMesh, save_3nf_before_lec, J3max_file, &
       & path_to_dir, path_to_hdf5_files, fn_head, fn_tails)
+    use NNNFFromFile, only: ChEFT3NIntHO, HDF5Term, group_hdf5_terms, accumulate_indexed_ho
     type(DMat), intent(inout) :: v
     type(ThreeBodyJacIsoChan), intent(in) :: jac
     real(8), intent(in) :: LECs(5), Lambda
@@ -954,50 +1010,107 @@ contains
     type(str), intent(in) :: Regulator, path_to_dir, path_to_hdf5_files, fn_head, fn_tails(:)
     logical, intent(in) :: save_3nf_before_lec
     integer, intent(in) :: NMesh, J3max_file
-    type(str) :: fnho
-    integer :: n, iop
+    type(str) :: fnho, fn
+    type(sys) :: s
+    type(ChEFT3NIntHO) :: vho
+    type(HDF5Term), allocatable :: terms(:)
+    integer :: n, iop, i, nterms, ig
+    integer, allocatable :: q(:,:), group(:), member(:)
+    type(NonAntisymmetrizedIsoQNs3), pointer :: state
     real(8), allocatable :: vtmp(:)
+    real(8) :: times(3)
     integer :: wunit=50
     integer(8) :: nelm
+    logical :: exists
+
     n = jac%GetNumberNAStates()
     call v%zeros(n, n)
-    if(jac%GetJ() > J3max_file) then
-      v%m(:,:) = 0.d0
-      return
+    if(jac%GetJ() > J3max_file .or. n < 1) return
+
+    ! A partial-wave cache contains unweighted terms in the input order.
+    ! Only the direct path can combine terms before the linear HO transform.
+    if(save_3nf_before_lec) then
+      nelm = int(n,kind(nelm)) * int(n+1,kind(nelm)) / int(2,kind(nelm))
+      allocate(vtmp(nelm))
+      fnho = get_file_name_ho_partial_wave_n2lo_isospin(jac, jac%GetNmax(), Regulator, RegulatorPower, 0.d0, Lambda, path_to_dir)
+      open(wunit, file=fnho%val, form="unformatted", access="stream")
+      write(wunit) jac%GetJ(), jac%GetParity(), jac%GetT(), jac%GetNmax(), nelm
+    else
+      allocate(q(8,n))
+      do i = 1, n
+        state => jac%GetNAS(i)
+        q(:,i) = [state%GetN12(),state%GetL12(),state%GetS12(),state%GetJ12(), &
+            & state%GetT12(),state%GetN3(),state%GetL3(),state%GetJ3()]
+      end do
     end if
 
-    if (n < 1) return
-    nelm = int(n,kind(nelm)) * int(n+1,kind(nelm)) / int(2,kind(nelm))
-    allocate(vtmp(nelm))
-
-    fnho = get_file_name_ho_partial_wave_n2lo_isospin(jac, jac%GetNmax(), Regulator, RegulatorPower, 0.d0, Lambda, path_to_dir)
-    if(save_3nf_before_lec) open(wunit, file=fnho%val, form="unformatted", access="stream")
-    if(save_3nf_before_lec) write(wunit) jac%GetJ(), jac%GetParity(), jac%GetT(), jac%GetNmax(), nelm
+    allocate(terms(size(fn_tails)))
+    nterms = 0
     do iop = 1, size(fn_tails)
-      call inside(vtmp, fn_tails(iop))
-      !if(Ops(iop)=="TwoPionC1") call inside(vtmp, "c1", LECs(1))
-      !if(Ops(iop)=="TwoPionC3") call inside(vtmp, "c3", LECs(2))
-      !if(Ops(iop)=="TwoPionC4") call inside(vtmp, "c4", LECs(3))
-      !if(Ops(iop)=="OnePion"  ) call inside(vtmp, "cD", LECs(4))
-      !if(Ops(iop)=="Contact"  ) call inside(vtmp, "cE", LECs(5))
-      if(save_3nf_before_lec) write(wunit) vtmp
+      fn = get_hdf5_file_name(jac, fn_tails(iop), path_to_hdf5_files)
+      exists = s%isfile(fn)
+      if(.not.exists) then
+        write(*,*) "Not found file: ", trim(fn%val)
+        if(.not.save_3nf_before_lec) cycle
+      end if
+      nterms = nterms + 1
+      if(exists) terms(nterms)%file = fn%val
+      terms(nterms)%weight = get_weight(fn_tails(iop))
     end do
+
+    if(.not.save_3nf_before_lec .and. nterms > 1) then
+      allocate(group(nterms))
+      call group_hdf5_terms(terms(:nterms), J12max, group)
+      do ig = 1, maxval(group)
+        member = pack([(i,i=1,nterms)], group == ig)
+        call transform_terms(terms(member))
+      end do
+    else
+      call transform_terms(terms(:nterms))
+    end if
     if(save_3nf_before_lec) close(wunit)
-    deallocate(vtmp)
 
   contains
-    subroutine inside(vv, fn_tail)
-      use NNNFFromFile, only: ChEFT3NIntHO
-      real(8), intent(inout) :: vv(:)
-      type(str) :: fn_tail
+    subroutine transform_terms(batch)
+      type(HDF5Term), intent(in) :: batch(:)
+      integer :: k
+      logical :: merged
+      character(64) :: label
+
+      if(.not.save_3nf_before_lec .and. size(batch) > 1) then
+        times = vho%init(jac%GetJ(), jac%GetParity(), jac%GetT(), jac%GetNmax(), jac%GetFrequency(), &
+            & RegulatorPower=RegulatorPower, Lambda=Lambda, J12max=J12max, MeshNum=NMesh, &
+            & terms=batch, merged=merged)
+        if(merged) then
+          write(label,'(a,i0,a)') "combined HDF5 terms (", size(batch), ")"
+          call print_times(label)
+          call accumulate_indexed_ho(vho, q, 1.d0, v%m)
+          call vho%fin()
+          return
+        end if
+      end if
+
+      do k = 1, size(batch)
+        if(allocated(batch(k)%file)) then
+          times = vho%init(jac%GetJ(), jac%GetParity(), jac%GetT(), jac%GetNmax(), jac%GetFrequency(), &
+              & batch(k)%file, RegulatorPower=RegulatorPower, Lambda=Lambda, J12max=J12max, MeshNum=NMesh)
+          call print_times(batch(k)%file)
+          if(save_3nf_before_lec) then
+            call inside(vtmp, batch(k)%weight)
+          else
+            call accumulate_indexed_ho(vho, q, batch(k)%weight, v%m)
+          end if
+          call vho%fin()
+        else
+          vtmp(:) = 0.d0
+        end if
+        if(save_3nf_before_lec) write(wunit) vtmp
+      end do
+    end subroutine transform_terms
+
+    function get_weight(fn_tail) result(lec_val)
+      type(str), intent(in) :: fn_tail
       real(8) :: lec_val
-      type(str) :: fn
-      type(ChEFT3NIntHO) :: vho
-      integer :: ibra, iket
-      real(8) :: times(3)
-      integer(8) :: nelm
-      type(sys) :: s
-      type(NonAntisymmetrizedIsoQNs3), pointer :: bra, ket
 
       lec_val = 1.d0
       if(s%find(fn_tail, s%str('c1'))) lec_val = LECs(1)
@@ -1006,26 +1119,23 @@ contains
       if(s%find(fn_tail, s%str('cD'))) lec_val = LECs(4)
       if(s%find(fn_tail, s%str('cE'))) lec_val = LECs(5)
       if(s%find(fn_head, s%str('1PV1P'))) lec_val = lec_val / 9.d0
+    end function get_weight
 
-      fn = get_hdf5_file_name(jac, fn_tail, path_to_hdf5_files)
-      vv(:) = 0.d0
-      if(.not. s%isfile(fn)) then
-        write(*,*) "Not found file: ", trim(fn%val)
-        return
-      end if
-      times = vho%init(jac%GetJ(), jac%GetParity(), jac%GetT(), &
-          & jac%GetNmax(), jac%GetFrequency(), fn%val, &
-          &  RegulatorPower=RegulatorPower, Lambda=Lambda, &
-          &  J12max=J12max, MeshNum=NMesh)
-      ! test mode (w/o interpolation)
-      !tiems =  vho%init(jac%j, jac%p, jac%t, jac%Nmax, jac%hw, fn, &
-      !  &  RegulatorPower=RegulatorPower, Lambda=Lambda, &
-      !  &  J12max=J12max, MeshNum=NMesh, intrp=.false.)
+    subroutine print_times(label)
+      character(*), intent(in) :: label
+
       if(myrank == 0) then
-        write(*,"(3a,f12.4,a,f12.4,a,f12.4,a)") "# calculating ", trim(fn_tail%val), " term, reading file:", &
+        write(*,"(3a,f12.4,a,f12.4,a,f12.4,a)") "# calculating ", trim(label), ", reading file:", &
             & times(1), " sec, interpolation:", times(2), " sec, mom->HO:", times(3), " sec"
       end if
-      call vho%SetLEC(1.d0)
+    end subroutine print_times
+
+    subroutine inside(vv, lec_val)
+      real(8), intent(out) :: vv(:)
+      real(8), intent(in) :: lec_val
+      integer :: ibra, iket
+      integer(8) :: nelm
+      type(NonAntisymmetrizedIsoQNs3), pointer :: bra, ket
 
       !$omp parallel
       !$omp do private(ibra, bra, iket, ket, nelm) schedule(dynamic)
@@ -1044,7 +1154,6 @@ contains
       end do
       !$omp end do
       !$omp end parallel
-      call vho%fin()
     end subroutine inside
 
     function get_hdf5_file_name(jac, kw, path) result(fn)

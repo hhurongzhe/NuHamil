@@ -27,7 +27,13 @@ module NNNFFromFile
   integer, parameter, private :: dp = real64
   integer, parameter, private :: sp = real32
 
+  type :: HDF5Term
+    character(:), allocatable :: file
+    real(dp) :: weight
+  end type HDF5Term
+
   type, private :: PWChan
+    integer :: file_index
     integer :: l12, s12, j12, t12, l3, j3
     integer, allocatable :: n12(:), n3(:), ns2i(:,:)
     integer :: Nho
@@ -125,11 +131,11 @@ module NNNFFromFile
   private :: GetChEFT3NIntHOFromQN
   private :: GetChEFT3NIntHOFromMat
   private :: SetLEC
-  private :: read_file
+  private :: read_file, read_header, compatible_header
   private :: set_ho_radial_quantum_numbers
   private :: FinChEFT3NIntMom
   private :: InitChEFT3NIntMom
-  private :: read_numbers
+  private :: read_numbers, open_header_dataset
   private :: read_momentum_mesh
   private :: read_pw_chan
   private :: read_matrix_elements
@@ -181,13 +187,15 @@ contains
   end subroutine FinChEFT3NIntHO
 
   function InitChEFT3NIntHO(this, J, P, T, Nmax, hw, &
-      &      fn, RegulatorPower, Lambda, MeshNum, intrp, J12max) result(times)
+      &      fn, RegulatorPower, Lambda, MeshNum, intrp, J12max, terms, merged) result(times)
     ! constructor
     ! input:
     ! J: total angular momentum of three-body Jacobi state (twice of physical J)
     ! P: total parity of three-body Jacobi state
     ! T: total isospin of three-body Jacobi state (twice of physical T)
     ! hw: frequency of harmonic oscillator basis (in unit of MeV)
+    ! terms: alternative to fn for a weighted sum with common HO overlaps
+    ! merged: required with terms, false if the caller must transform each file separately
     ! fn: full file name we have to read (hdf5 file from K. Hebeler)
     ! RegulatorPower: power of regulator function, f(p,q) = exp(- ( (p^2 + q^2) / (2Lambda^2) )^{regulator power}), default is 2
     ! Lambda: cut off of regulator function in unit of MeV, default is 500 MeV
@@ -202,11 +210,13 @@ contains
     !        times(3) is time used to transform from momentum to harmonic oscillator
     !
     use MyLibrary, only: gauss_legendre
-    class(ChEFT3NIntHO), intent(inout) :: this
+    class(ChEFT3NIntHO), intent(inout), target :: this
     real(dp) :: times(3)
     integer, intent(in) :: J, P, T, Nmax
     real(dp), intent(in) :: hw
-    character(*), intent(in) :: fn
+    character(*), intent(in), optional :: fn
+    type(HDF5Term), intent(in), optional :: terms(:)
+    logical, intent(out), optional :: merged
     integer, intent(in), optional :: RegulatorPower, MeshNum
     real(dp), intent(in), optional :: Lambda
     logical, intent(in), optional :: intrp
@@ -225,12 +235,15 @@ contains
     if(present(RegulatorPower)) RegulatorPow = RegulatorPower
     if(present(J12max)) this%ms%J12max = J12max
     if(present(intrp)) interpolate = intrp
-    allocate(this%ms%LSJTlj2idx(0:Nmax,0:1,0:Nmax+1,0:1,0:Nmax,Nmax+1))
-    this%ms%LSJTlj2idx(:,:,:,:,:,:) = 0
 
     !$ ti = omp_get_wtime()
-    call read_file(this%ms, fn)
+    call read_file(this%ms, fn, terms, merged)
     !$ times(1) = omp_get_wtime() - ti
+    if(present(terms)) then
+      if(.not.merged) return
+    end if
+    allocate(this%ms%LSJTlj2idx(0:Nmax,0:1,0:Nmax+1,0:1,0:Nmax,Nmax+1))
+    this%ms%LSJTlj2idx(:,:,:,:,:,:) = 0
     do ch = 1, this%ms%Nalpha
       if(this%ms%alpha(ch)%l12 > Nmax) cycle
       if(this%ms%alpha(ch)%j12 > Nmax+1) cycle
@@ -285,6 +298,54 @@ contains
     !call TransformMomToHO_Test(this)
     call vmom%fin()
   end function InitChEFT3NIntHO
+
+  ! Map the NAS states once per partial-wave basis. Tile the lower triangle
+  ! so both writes of each symmetric pair stay local to the same thread.
+  subroutine accumulate_indexed_ho(this, q, weight, v)
+    type(ChEFT3NIntHO), intent(in) :: this
+    integer, intent(in) :: q(:,:)
+    real(dp), intent(in) :: weight
+    real(dp), intent(inout) :: v(:,:)
+    integer, parameter :: block_size = 32
+    integer :: a, b, i, j, ia, ib, n, c, cb, ra, rb, nblocks
+    integer, allocatable :: pw(:), rad(:), phase(:)
+    real(dp) :: me
+
+    n = size(q,2)
+    allocate(pw(n), rad(n), phase(n))
+    do i = 1, n
+      c = this%ms%LSJTlj2idx(q(2,i),q(3,i),q(4,i),q(5,i),q(7,i),(q(8,i)+1)/2)
+      pw(i) = c
+      rad(i) = 0
+      if(c /= 0) rad(i) = this%ms%alpha(c)%ns2i(q(1,i),q(6,i))
+      ! The parity is fixed, so the Fourier phase factors into two signs.
+      phase(i) = (-1)**((q(2,i)+q(7,i))/2+q(7,i))
+    end do
+
+    nblocks = (n+block_size-1)/block_size
+    !$omp parallel do schedule(dynamic) private(b,ia,ib,i,j,c,cb,ra,rb,me)
+    do a = nblocks, 1, -1
+      ia = (a-1)*block_size+1
+      do b = 1, a
+        ib = (b-1)*block_size+1
+        do i = ia, min(ia+block_size-1,n)
+          c = pw(i)
+          ra = rad(i)
+          if(ra == 0) cycle
+          do j = ib, min(ib+block_size-1,i)
+            cb = pw(j)
+            rb = rad(j)
+            if(rb == 0) cycle
+            me = this%ch(c,cb)%v(ra,rb) * real(phase(i)*phase(j),dp) &
+                & * (1._dp/sqrt(3._dp))**3 * this%LEC * hc
+            v(i,j) = v(i,j) + 3._dp * me * weight
+            v(j,i) = v(i,j)
+          end do
+        end do
+      end do
+    end do
+    !$omp end parallel do
+  end subroutine accumulate_indexed_ho
 
   function GetChEFT3NIntHOFromQN(this, n12, l12, s12, j12, t12, n3, l3, j3, &
       &                                n45, l45, s45, j45, t45, n6, l6, j6) result(me)
@@ -349,32 +410,107 @@ contains
     this%LEC = lec
   end subroutine SetLEC
 
-  subroutine read_file(ms, fn)
+  subroutine read_header(ms, fn)
     type(ModelSpace), intent(inout) :: ms
     character(*), intent(in) :: fn
-    integer :: error
-    integer :: Np, Nq, Nalpha, ch
+
+    call read_numbers(fn, ms%Np, ms%Nq, ms%Nalpha_file)
+    allocate(ms%PMom(ms%Np), ms%QMom(ms%Nq))
+    call read_momentum_mesh(fn, "p mesh", ms%Np, ms%PMom)
+    call read_momentum_mesh(fn, "q mesh", ms%Nq, ms%QMom)
+    call read_pw_chan(fn, "pw channels", ms)
+  end subroutine read_header
+
+  ! Assign groups by first occurrence without reordering the input terms.
+  ! Only headers are retained here, never the momentum matrices themselves.
+  subroutine group_hdf5_terms(terms, J12max, group)
+    type(HDF5Term), intent(in) :: terms(:)
+    integer, intent(in) :: J12max
+    integer, intent(out) :: group(size(terms))
+    type(ModelSpace), allocatable :: header(:)
+    integer :: i, j, ngroup, error
+
+    call h5open_f(error)
+    allocate(header(size(terms)))
+    ngroup = 0
+    do i = 1, size(terms)
+      header(i)%J12max = J12max
+      call read_header(header(i), terms(i)%file)
+      group(i) = 0
+      do j = 1, i-1
+        if(.not.compatible_header(header(j), header(i))) cycle
+        group(i) = group(j)
+        exit
+      end do
+      if(group(i) /= 0) cycle
+      ngroup = ngroup + 1
+      group(i) = ngroup
+    end do
+    call h5close_f(error)
+  end subroutine group_hdf5_terms
+
+  ! Equal sizes alone do not imply identical overlap matrices. Require
+  ! the same ordered mesh, quadrature weights and retained file channels.
+  logical function compatible_header(ms, other) result(ok)
+    type(ModelSpace), intent(in) :: ms, other
+    integer :: i
+
+    ok = .false.
+    if(ms%Np /= other%Np .or. ms%Nq /= other%Nq) return
+    if(ms%Nalpha_file /= other%Nalpha_file .or. ms%Nalpha /= other%Nalpha) return
+    if(any(ms%PMom%p /= other%PMom%p) .or. any(ms%PMom%w /= other%PMom%w)) return
+    if(any(ms%QMom%p /= other%QMom%p) .or. any(ms%QMom%w /= other%QMom%w)) return
+    do i = 1, ms%Nalpha
+      associate(a => ms%alpha(i), b => other%alpha(i))
+        if(a%file_index /= b%file_index) return
+        if(any([a%l12,a%s12,a%j12,a%t12,a%l3,a%j3] /= [b%l12,b%s12,b%j12,b%t12,b%l3,b%j3])) return
+      end associate
+    end do
+    ok = .true.
+  end function compatible_header
+
+  subroutine read_file(ms, fn, terms, merged)
+    type(ModelSpace), intent(inout), target :: ms
+    character(*), intent(in), optional :: fn
+    type(HDF5Term), intent(in), optional :: terms(:)
+    logical, intent(out), optional :: merged
+    integer :: error, i, ch
     integer :: ip, iq, ipq
 
     call h5open_f(error)
+    if(present(merged)) merged = .false.
+    if(present(terms)) then
+      if(present(fn) .or. .not.present(merged) .or. size(terms) == 0) error stop 'Invalid Hebeler term list'
+      call read_header(ms, terms(1)%file)
+      do i = 2, size(terms)
+        block
+          type(ModelSpace) :: other
+          other%J12max = ms%J12max
+          call read_header(other, terms(i)%file)
+          if(compatible_header(ms, other)) cycle
+        end block
+        ! Fall back before allocating or modifying any momentum matrices.
+        deallocate(ms%PMom, ms%QMom, ms%alpha)
+        call h5close_f(error)
+        return
+      end do
+      merged = .true.
+    else
+      if(.not.present(fn)) error stop 'Missing Hebeler filename'
+      call read_header(ms, fn)
+    end if
 
-    call read_numbers(fn, Np, Nq, Nalpha)
-    ms%Np = Np
-    ms%Nq = Nq
-    ms%Nalpha_file = Nalpha
-    allocate(ms%PMom(Np))
-    allocate(ms%QMom(Nq))
-
-    call read_momentum_mesh(fn, "p mesh", sqrt(2._dp), ms%Np, ms%PMom)
-    call read_momentum_mesh(fn, "q mesh", sqrt(1.5_dp), ms%Nq, ms%QMom)
-    !call read_momentum_mesh(fn, "p mesh", 1.d0, ms%Np, ms%PMom)
-    !call read_momentum_mesh(fn, "q mesh", 1.d0, ms%Nq, ms%QMom)
-    ms%Npq = Np * Nq
+    ! Compare the raw file grids before the conversion to Jacobi units.
+    ms%PMom%p = ms%PMom%p * sqrt(2._dp)
+    ms%PMom%w = ms%PMom%w * sqrt(2._dp)
+    ms%QMom%p = ms%QMom%p * sqrt(1.5_dp)
+    ms%QMom%w = ms%QMom%w * sqrt(1.5_dp)
+    ms%Npq = ms%Np * ms%Nq
     allocate(ms%pq(ms%Npq))
-    allocate(ms%ipiq2ipq(Np,Nq))
+    allocate(ms%ipiq2ipq(ms%Np,ms%Nq))
     ipq = 0
-    do ip = 1, Np
-      do iq = 1, Nq
+    do ip = 1, ms%Np
+      do iq = 1, ms%Nq
         ipq = ipq + 1
         ms%pq(ipq)%ip = ip
         ms%pq(ipq)%iq = iq
@@ -386,7 +522,6 @@ contains
       end do
     end do
 
-    call read_pw_chan(fn, "pw channels", ms)
     do ch = 1, ms%Nalpha
       call set_ho_radial_quantum_numbers(ms%alpha(ch), ms%Nmax)
     end do
@@ -395,8 +530,13 @@ contains
 #endif
 
     call vmom%init(ms)
-    call read_matrix_elements(fn, "matrix elements", vmom)
-
+    if(present(terms)) then
+      do i = 1, size(terms)
+        call read_matrix_elements(terms(i)%file, "matrix elements", vmom, terms(i)%weight)
+      end do
+    else
+      call read_matrix_elements(fn, "matrix elements", vmom, 1._dp)
+    end if
     call h5close_f(error)
   end subroutine read_file
 
@@ -404,23 +544,19 @@ contains
     type(PWChan), intent(inout) :: alpha
     integer, intent(in) :: Nmax
     integer :: l12, l3
-    integer :: cnt, N, n12, n3
+    integer :: cnt, N, n12, n3, nrad
     l12 = alpha%l12
     l3  = alpha%l3
-    cnt = 0
-    do N = 0, (Nmax-l12-l3)/2
-      do n12 = 0, N
-        n3 = N - n12
-        cnt = cnt + 1
-      end do
-    end do
-
+    ! Integer division truncates (-1)/2 to zero, even for an empty shell.
+    nrad = (Nmax-l12-l3)/2
+    if(l12+l3 > Nmax) nrad = -1
+    cnt = (nrad+1)*(nrad+2)/2
     alpha%Nho = cnt
     allocate(alpha%n12(cnt), alpha%n3(cnt))
     allocate(alpha%ns2i(0:Nmax/2, 0:Nmax/2))
     alpha%ns2i(:,:) = 0
     cnt = 0
-    do N = 0, (Nmax-l12-l3)/2
+    do N = 0, nrad
       do n12 = 0, N
         n3 = N - n12
         cnt = cnt + 1
@@ -457,15 +593,49 @@ contains
         this%ch(chbra, chket)%pq => ms%pq
         this%ch(chbra, chket)%ch_bra => ms%alpha(chbra)
         this%ch(chbra, chket)%ch_ket => ms%alpha(chket)
-        if(chket>chbra)then
-          this%ch(chbra,chket)%zero=.true.
-          cycle
-        end if
-        allocate(this%ch(chbra,chket)%v(ms%Npq, ms%Npq))
-        this%ch(chbra,chket)%zero=.false.
+        this%ch(chbra,chket)%zero = .true.
       end do
     end do
   end subroutine InitChEFT3NIntMom
+
+  ! h5dread_f with H5S_ALL reads the whole dataset, irrespective of the
+  ! length of the destination array. Check header lengths before reading.
+  subroutine open_header_dataset(hfile, name, hd, n, fields)
+    integer(hid_t), intent(in) :: hfile
+    character(*), intent(in) :: name
+    integer(hid_t), intent(out) :: hd
+    integer, intent(in) :: n
+    character(*), intent(in), optional :: fields(:)
+    integer(hid_t) :: space, dtype
+    integer(hsize_t) :: count
+    integer :: i, nfields, nlen, error
+    character(128) :: field
+    logical, allocatable :: found(:)
+
+    call h5dopen_f(hfile, name, hd, error)
+    if(error < 0) error stop 'Hebeler header: dataset open failed'
+    call h5dget_space_f(hd, space, error)
+    if(error < 0) error stop 'Hebeler header: space failed'
+    call h5sget_simple_extent_npoints_f(space, count, error)
+    if(error < 0 .or. count /= n) error stop 'Hebeler header: invalid dataset length'
+    call h5sclose_f(space, error)
+    if(.not.present(fields)) return
+
+    call h5dget_type_f(hd, dtype, error)
+    if(error < 0) error stop 'Hebeler header: type query failed'
+    call h5tget_nmembers_f(dtype, nfields, error)
+    if(error < 0) error stop 'Hebeler header: field count failed'
+    allocate(found(size(fields)))
+    found(:) = .false.
+    do i = 0, nfields-1
+      field = ' '
+      call h5tget_member_name_f(dtype, i, field, nlen, error)
+      if(error < 0) error stop 'Hebeler header: field query failed'
+      if(nlen > 0 .and. nlen <= len(field)) found = found .or. fields == field(:nlen)
+    end do
+    call h5tclose_f(dtype, error)
+    if(.not.all(found)) error stop 'Hebeler header: missing field'
+  end subroutine open_header_dataset
 
   subroutine read_numbers(fn, Np, Nq, Nalpha)
     character(*), intent(in) :: fn
@@ -478,56 +648,61 @@ contains
     integer :: error
 
     call h5fopen_f(fn, h5f_acc_rdonly_f, hfile, error)
-
-    call h5dopen_f(hfile, "Np",     hd_Np,     error)
-    call h5dopen_f(hfile, "Nq",     hd_Nq,     error)
-    call h5dopen_f(hfile, "Nalpha", hd_Nalpha, error)
+    if(error < 0) error stop 'Hebeler header: HDF5 open failed'
+    call open_header_dataset(hfile, "Np", hd_Np, 1)
+    call open_header_dataset(hfile, "Nq", hd_Nq, 1)
+    call open_header_dataset(hfile, "Nalpha", hd_Nalpha, 1)
 
     ndim(1) = 1
     call h5dread_f(hd_Np,     h5t_native_integer, Np,     ndim, error)
+    if(error < 0) error stop 'Hebeler header: dimension read failed'
     call h5dread_f(hd_Nq,     h5t_native_integer, Nq,     ndim, error)
+    if(error < 0) error stop 'Hebeler header: dimension read failed'
     call h5dread_f(hd_Nalpha, h5t_native_integer, Nalpha, ndim, error)
+    if(error < 0) error stop 'Hebeler header: dimension read failed'
 
+    if(Np < 1 .or. Nq < 1 .or. Nalpha < 0) error stop 'Hebeler header: invalid dimensions'
     call h5dclose_f(hd_Np,     error)
     call h5dclose_f(hd_Nq,     error)
     call h5dclose_f(hd_Nalpha, error)
     call h5fclose_f(hfile, error)
   end subroutine read_numbers
 
-  subroutine read_momentum_mesh(fn, dname, factor, Np, PMom)
+  subroutine read_momentum_mesh(fn, dname, Np, PMom)
     character(*), intent(in) :: fn, dname
     integer, intent(in) :: Np
-    real(dp), intent(in) :: factor
     type(Momentum), intent(inout) :: PMom(:)
     integer(hsize_t), dimension(1) :: ndim
     integer(hid_t) :: hfile
     integer(hid_t) :: hd
     integer(hid_t) :: dtype
-    integer(size_t) :: type_sizei, type_sized, type_size, offset
+    integer(size_t) :: type_sized, offset
     integer :: error, idx
     real(dp), allocatable :: p(:), w(:)
 
     ndim(1) = Np
     allocate(p(Np), w(Np))
     call h5fopen_f(fn, h5f_acc_rdonly_f, hfile, error)
-    call h5dopen_f(hfile, dname, hd, error)
-
-    call h5tget_size_f(h5t_native_integer, type_sizei, error)
-    call h5tget_size_f(h5t_native_double,  type_sized, error)
-    type_size = type_sizei + 2*type_sized
+    if(error < 0) error stop 'Hebeler mesh: HDF5 open failed'
+    call open_header_dataset(hfile, dname, hd, Np, [character(11) :: "mesh point", "mesh weight"])
+    call h5tget_size_f(h5t_native_double, type_sized, error)
 
     call h5tcreate_f(h5t_compound_f, type_sized, dtype, error)
     offset = 0
     call h5tinsert_f(dtype, "mesh point", offset, h5t_native_double, error)
     call h5dread_f(hd, dtype, p, ndim, error)
+    if(error < 0) error stop 'Hebeler header: field read failed'
+    call h5tclose_f(dtype, error)
 
     call h5tcreate_f(h5t_compound_f, type_sized, dtype, error)
     call h5tinsert_f(dtype, "mesh weight", offset, h5t_native_double, error)
     call h5dread_f(hd, dtype, w, ndim, error)
+    if(error < 0) error stop 'Hebeler header: field read failed'
+    call h5tclose_f(dtype, error)
 
     do idx = 1, Np
-      Pmom(idx)%p = p(idx) * factor
-      Pmom(idx)%w = w(idx) * factor
+      Pmom(idx)%p = p(idx)
+      Pmom(idx)%w = w(idx)
     end do
     call h5dclose_f(hd, error)
     call h5fclose_f(hfile, error)
@@ -552,49 +727,56 @@ contains
     l12 = 0; s12 = 0; j12 = 0; t12 = 0; l3 = 0; j3 = 0
 
     call h5fopen_f(fn, h5f_acc_rdonly_f, hfile, error)
-    call h5dopen_f(hfile, dname, hd, error)
-
+    if(error < 0) error stop 'Hebeler channels: HDF5 open failed'
+    call open_header_dataset(hfile, dname, hd, ms%Nalpha_file, &
+        & [character(5) :: "L_12", "S_12", "J_12", "T_12", "l_3", "2*j_3"])
     call h5tget_size_f(h5t_native_integer, type_sizei, error)
 
     offset = 0
     call h5tcreate_f(h5t_compound_f, type_sizei, dtype, error)
     call h5tinsert_f(dtype, "L_12", offset, h5t_native_integer, error)
     call h5dread_f(hd, dtype, l12, ndim, error)
+    if(error < 0) error stop 'Hebeler header: field read failed'
+    call h5tclose_f(dtype, error)
 
     call h5tcreate_f(h5t_compound_f, type_sizei, dtype, error)
     call h5tinsert_f(dtype, "S_12", offset, h5t_native_integer, error)
     call h5dread_f(hd, dtype, s12, ndim, error)
+    if(error < 0) error stop 'Hebeler header: field read failed'
+    call h5tclose_f(dtype, error)
 
     call h5tcreate_f(h5t_compound_f, type_sizei, dtype, error)
     call h5tinsert_f(dtype, "J_12", offset, h5t_native_integer, error)
     call h5dread_f(hd, dtype, j12, ndim, error)
+    if(error < 0) error stop 'Hebeler header: field read failed'
+    call h5tclose_f(dtype, error)
 
     call h5tcreate_f(h5t_compound_f, type_sizei, dtype, error)
     call h5tinsert_f(dtype, "T_12", offset, h5t_native_integer, error)
     call h5dread_f(hd, dtype, t12, ndim, error)
+    if(error < 0) error stop 'Hebeler header: field read failed'
+    call h5tclose_f(dtype, error)
 
     call h5tcreate_f(h5t_compound_f, type_sizei, dtype, error)
     call h5tinsert_f(dtype, "l_3", offset, h5t_native_integer, error)
     call h5dread_f(hd, dtype, l3, ndim, error)
+    if(error < 0) error stop 'Hebeler header: field read failed'
+    call h5tclose_f(dtype, error)
 
     call h5tcreate_f(h5t_compound_f, type_sizei, dtype, error)
     call h5tinsert_f(dtype, "2*j_3", offset, h5t_native_integer, error)
     call h5dread_f(hd, dtype, j3, ndim, error)
+    if(error < 0) error stop 'Hebeler header: field read failed'
+    call h5tclose_f(dtype, error)
 
-    if(ms%J12max/=-1) then
-      cnt = 0
-      do idx = 1, ms%Nalpha_file
-        if(j12(idx) > ms%J12max) cycle
-        cnt = cnt + 1
-      end do
-      ms%Nalpha = cnt
-    end if
+    if(ms%J12max >= 0) ms%Nalpha = count(j12 <= ms%J12max)
     allocate(ms%alpha(ms%Nalpha))
 
     cnt = 0
     do idx = 1, ms%Nalpha_file
       if(ms%J12max>-1 .and. j12(idx) > ms%J12max) cycle
       cnt = cnt + 1
+      ms%alpha(cnt)%file_index = idx
       ms%alpha(cnt)%l12 = l12(idx)
       ms%alpha(cnt)%s12 = s12(idx)
       ms%alpha(cnt)%j12 = j12(idx)
@@ -608,84 +790,91 @@ contains
     deallocate(l12, s12, j12, t12, l3, j3)
   end subroutine read_pw_chan
 
-  subroutine read_matrix_elements(fn, dname, vmom)
-    ! orignally, file is written like <alpha' q' p' | v | alpha q p> format.
-    ! But, fortran is column major <p' q' alpha' | v | p q alpha>
-    ! Caution: loop for partial wave channels is not general. Since the order of index in
-    ! the original files are ascending order with respect to J12, it should be OK.
-    !
+  subroutine read_matrix_elements(fn, dname, vmom, weight)
+    ! The file is ordered <alpha' q' p' | v | alpha q p>.
+    ! Fortran reads the axes as <p' q' alpha' | v | p q alpha>.
     character(*), intent(in) :: fn, dname
     type(ChEFT3NIntMom), intent(inout) :: vmom
-    integer(hsize_t), dimension(6) :: ndim
-    integer(hid_t) :: hfile
-    integer(hid_t) :: hd
+    real(dp), intent(in) :: weight
+    integer(hsize_t) :: ndim(6), dims(6), maxdims(6), start(6), count(6)
+    integer(hid_t) :: hfile, hd, fs, ms
     integer :: chbra, chket, ip_bra, iq_bra, ip_ket, iq_ket, ipq_bra, ipq_ket
-    integer :: error
+    integer :: error, rank, first, nb, ib, slab, ik
     real(sp), allocatable :: v_in(:,:,:,:,:,:)
     real(dp) :: v
 
-    ndim(1) = vmom%ms%Np
-    ndim(2) = vmom%ms%Nq
-    ndim(3) = vmom%ms%Nalpha_file
-    ndim(4) = vmom%ms%Np
-    ndim(5) = vmom%ms%Nq
-    ndim(6) = vmom%ms%Nalpha_file
+    ! Read at most four adjacent bra channels into one reusable FP32 slab.
+    slab = min(4, vmom%ms%Nalpha)
+    if(slab < 1 .or. weight == 0._dp) return
+    ndim(1:3) = [vmom%ms%Np, vmom%ms%Nq, vmom%ms%Nalpha_file]
+    ndim(4:6) = ndim(1:3)
+    call h5fopen_f(fn, h5f_acc_rdonly_f, hfile, error)
+    if(error < 0) error stop 'Hebeler matrix: HDF5 open failed'
+    call h5dopen_f(hfile, dname, hd, error)
+    if(error < 0) error stop 'Hebeler matrix: dataset open failed'
+    call h5dget_space_f(hd, fs, error)
+    if(error < 0) error stop 'Hebeler matrix: space failed'
+    call h5sget_simple_extent_ndims_f(fs, rank, error)
+    if(error < 0 .or. rank /= 6) error stop 'Hebeler matrix: invalid rank'
+    call h5sget_simple_extent_dims_f(fs, dims, maxdims, error)
+    if(error < 0 .or. any(dims /= ndim)) error stop 'Hebeler matrix: invalid dimensions'
+    allocate(v_in(ndim(1),ndim(2),ndim(3),ndim(4),ndim(5),slab))
 
-    block
-      integer(hid_t) fs,ms
-      integer(hsize_t) start(6),count(6)
-      integer first,nb,ib,slab
-      real(dp) vmax
-      ! The HO transform consumes only chket<=chbra.
-      slab=min(4,vmom%ms%Nalpha)
-      if(slab<1)return
-      allocate(v_in(ndim(1),ndim(2),ndim(3),ndim(4),ndim(5),slab))
-      call h5fopen_f(fn,h5f_acc_rdonly_f,hfile,error)
-      if (error < 0) error stop 'Hebeler matrix: HDF5 open failed'
-      call h5dopen_f(hfile,dname,hd,error)
-      if (error < 0) error stop 'Hebeler matrix: dataset open failed'
-      call h5dget_space_f(hd,fs,error)
-      if (error < 0) error stop 'Hebeler matrix: space failed'
-      do first=1,vmom%ms%Nalpha,slab
-        nb=min(slab,vmom%ms%Nalpha-first+1)
-        start=0;start(6)=first-1
-        count=ndim;count(6)=nb
-        call h5sselect_hyperslab_f(fs,H5S_SELECT_SET_F,start,count,error)
-        if (error < 0) error stop 'Hebeler matrix: selection failed'
-        call h5screate_simple_f(6,count,ms,error)
-        if (error < 0) error stop 'Hebeler matrix: memory space failed'
-        call h5dread_f(hd,h5t_native_real,v_in,count,error,mem_space_id=ms,file_space_id=fs)
-        if (error < 0) error stop 'Hebeler matrix: read failed'
-        call h5sclose_f(ms,error)
-        !$omp parallel do collapse(2) schedule(dynamic) private(chbra,iq_bra,ip_bra,ipq_bra,iq_ket,ip_ket,ipq_ket,v,vmax)
-        do ib=1,nb
-          do chket=1,first+nb-1
-            chbra=first+ib-1
-            if(chket>chbra)cycle
-            vmax=0
-            do ip_bra=1,vmom%ms%Np
-              do ip_ket=1,vmom%ms%Np
-                do iq_ket=1,vmom%ms%Nq
-                  ipq_ket=vmom%ms%ipiq2ipq(ip_ket,iq_ket)
-                  do iq_bra=1,vmom%ms%Nq
-                    ipq_bra=vmom%ms%ipiq2ipq(ip_bra,iq_bra)
-                    v=dble(v_in(ip_ket,iq_ket,chket,ip_bra,iq_bra,ib))
-                    vmom%ch(chbra,chket)%v(ipq_bra,ipq_ket)=v
-                    vmax=max(vmax,abs(v))
+    first = 1
+    do while(first <= vmom%ms%Nalpha)
+      start = 0
+      start(6) = vmom%ms%alpha(first)%file_index-1
+      nb = 1
+      do while(nb < slab .and. first+nb <= vmom%ms%Nalpha)
+        if(vmom%ms%alpha(first+nb)%file_index /= start(6)+nb+1) exit
+        nb = nb + 1
+      end do
+      count = ndim
+      count(6) = nb
+      call h5sselect_hyperslab_f(fs, H5S_SELECT_SET_F, start, count, error)
+      if(error < 0) error stop 'Hebeler matrix: selection failed'
+      call h5screate_simple_f(6, count, ms, error)
+      if(error < 0) error stop 'Hebeler matrix: memory space failed'
+      call h5dread_f(hd, h5t_native_real, v_in, count, error, mem_space_id=ms, file_space_id=fs)
+      if(error < 0) error stop 'Hebeler matrix: read failed'
+      call h5sclose_f(ms, error)
+
+      !$omp parallel do collapse(2) schedule(dynamic) private(chbra,ik,iq_bra,ip_bra,ipq_bra,iq_ket,ip_ket,ipq_ket,v)
+      do ib = 1, nb
+        do chket = 1, first+nb-1
+          chbra = first+ib-1
+          if(chket > chbra) cycle
+          ik = vmom%ms%alpha(chket)%file_index
+          ! Apply the original cutoff to each unweighted block. Accumulate the
+          ! union of active blocks without applying a second cutoff to the sum.
+          if(maxval(abs(v_in(:,:,ik,:,:,ib))) < 1.d-16) cycle
+          associate(mat => vmom%ch(chbra,chket))
+            if(mat%zero) then
+              allocate(mat%v(vmom%ms%Npq,vmom%ms%Npq))
+              mat%v(:,:) = 0._dp
+              mat%zero = .false.
+            end if
+            do ip_bra = 1, vmom%ms%Np
+              do ip_ket = 1, vmom%ms%Np
+                do iq_ket = 1, vmom%ms%Nq
+                  ipq_ket = vmom%ms%ipiq2ipq(ip_ket,iq_ket)
+                  do iq_bra = 1, vmom%ms%Nq
+                    ipq_bra = vmom%ms%ipiq2ipq(ip_bra,iq_bra)
+                    v = real(v_in(ip_ket,iq_ket,ik,ip_bra,iq_bra,ib),dp)
+                    mat%v(ipq_bra,ipq_ket) = mat%v(ipq_bra,ipq_ket) + weight * v
                   end do
                 end do
               end do
             end do
-            vmom%ch(chbra,chket)%zero=vmax<1.d-16
-          end do
+          end associate
         end do
-        !$omp end parallel do
       end do
-      call h5sclose_f(fs,error)
-    end block
+      !$omp end parallel do
+      first = first + nb
+    end do
+    call h5sclose_f(fs, error)
     call h5dclose_f(hd, error)
     call h5fclose_f(hfile, error)
-    deallocate(v_in)
   end subroutine read_matrix_elements
 
   subroutine PrintModelSpace(ms)
@@ -895,7 +1084,7 @@ contains
         l45 = ms%alpha(chket)%l12
         l6  = ms%alpha(chket)%l3
         nk  = ms%alpha(chket)%nho
-        if(nk < 1) cycle
+        if(nk < 1 .or. vmom%ch(chbra,chket)%zero) cycle
 
         MatMom = vmom%ch(chbra,chket)%v
         do nbra = 1, nb
@@ -1177,7 +1366,7 @@ contains
     do chbra = 1, this%ms%Nalpha
       do chket = 1, chbra
         write(iunit,"(a,2i4)") "Channel: ", chbra, chket
-        call this%ch(chbra,chket)%PrintMomMat(iunit)
+        if(.not.this%ch(chbra,chket)%zero) call this%ch(chbra,chket)%PrintMomMat(iunit)
       end do
     end do
   end subroutine PrintChEFT3NIntMom

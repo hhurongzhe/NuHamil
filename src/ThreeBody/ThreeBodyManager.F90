@@ -96,9 +96,7 @@ contains
     type(ThreeBodyJacIsoChan) :: jac
     integer :: j, p, t
     type(sys) :: s
-    type(ThreeBodyJacOpChanIso) :: U
-    type(NNNForceIsospin) :: v3
-    type(str) :: f, fv, fut
+    type(str) :: f
     integer :: wunit = 21, runit = 22, Nmax
 
     j = params%jket
@@ -106,7 +104,7 @@ contains
     t = params%tket
     Nmax = GetRampNmax(j, params%ramp)
     f = jac%GetFileName(j,p,t,Nmax,params%path_to_tmp_dir)
-    write(*,*) "Calculating NNN force and transformation matrix..."
+    write(*,*) "Calculating NNN force..."
     write(*,'(a, i4, a, i2, a, i2, a, i2, a, i2)') &
         &  'myrank=', myrank, ',  :Calculating for J = ', &
         &   j, '/2,   P = ', p, ',   T = ', t, &
@@ -126,29 +124,7 @@ contains
     call jac%readf(params%hw,runit,Nmax)
     close(runit)
 
-    if(jac%GetNumberNAStates() < 1 .or. jac%GetNumberAStates() < 1) then
-      call jac%fin()
-      return
-    end if
-
-    if(params%NN_only) then
-      call jac%fin()
-      write(*,'(a)') 'To calculate the 3BME, turn NN_only to .false.'
-      return
-    end if
-
-    fv = U%GetFileName(jac,params%hw,s%str("NNNint"),params,params%lambda)
-    fut = U%GetFileName(jac,params%hw,s%str("UT"),params,params%lambda)
-    if(s%isfile(fv) .and. s%isfile(fut)) then
-      call jac%fin()
-      return
-    end if
-    call v3%InitNNNForce(jac)
-    call U%init(jac,jac,s%str("UT"))
-    call v3%SetNNNForce(U, params)
-
-    call v3%fin()
-    call U%fin()
+    call cache_nnn_force(jac, params)
     call jac%fin()
   end subroutine calc_NNN_jacobi_isospin_channel
 
@@ -755,10 +731,15 @@ contains
     call kin_jac%set(kin_rel)
     call vnn_jac%set(vnn)
 
-    call U_jac%init(jac,jac,s%str("UT"))
     call v3n_jac%init(jac)
     if(.not. params%NN_only) then
-      call v3n_jac%SetNNNForce(U_jac, params)
+      if(params%renorm%val == 'bare') then
+        call v3n_jac%SetNNNForce(params=params)
+      else
+        call U_jac%init(jac,jac,s%str("UT"))
+        call v3n_jac%SetNNNForce(U_jac, params)
+        call U_jac%release()
+      end if
     end if
 
     ti = omp_get_wtime()
@@ -1148,9 +1129,14 @@ contains
     call chket%init(params%hw,jket,pket,tket,params%N3max,params%path_to_tmp_dir)
 
     ! --- 3b evolved ---
-    call U_jac%init(chket,chket,s%str("UT"))
     call v3n_jac%init(chket)
-    call v3n_jac%SetNNNForce(U_jac,params)
+    if(params%renorm%val == 'bare') then
+      call v3n_jac%SetNNNForce(params=params)
+    else
+      call U_jac%init(chket,chket,s%str("UT"))
+      call v3n_jac%SetNNNForce(U_jac,params)
+      call U_jac%release()
+    end if
     call opjac_T%init(chbra,chket,s%str("NNNfromTkin"))
     call opjac_vs0%init(chbra,chket,s%str("NNNfrom2N_central"))
     call opjac_vs1%init(chbra,chket,s%str("NNNfrom2N_spinorbit"))
@@ -1341,6 +1327,7 @@ contains
   end subroutine check_norms
 
   subroutine check_norms_old(params)
+    use NNNForceHOIsospin, only: nnn_force_cached
     use ClassSys, only: sys
     use TwoBodyRelativeSpace
     use NNForceIsospin
@@ -1377,25 +1364,15 @@ contains
     open(runit,file=f%val,status='old',form='unformatted',access='stream')
     call jac%readf(params%hw,runit,Nmax)
     close(runit)
-    fv = ut%GetFileName(jac,params%hw,s%str("NNNint"),params,params%lambda)
-    fut = ut%GetFileName(jac,params%hw,s%str("UT"),params,params%lambda)
-    if(.not. s%isfile(fv)) then
-      write(*,*) "3N int file is not found! Do actual calcualtions first!"
+    if(.not. nnn_force_cached(jac, params, fv, fut)) then
+      write(*,*) "Missing three-body cache. Calculate the interaction first."
+      call jac%fin()
       return
     end if
-    if(.not. s%isfile(fut)) then
-      write(*,*) "3N unitrary transformation file is not found! Do actual calcualtions first!"
-      return
-    end if
-
 
     call vtot%init(jac,jac,s%str("hamil"))
-    call ut%init(jac,jac,s%str("UT"))
     open(runit,file=fv%val,status='old',form='unformatted',access='stream')
     call vtot%readf(jac, runit, jac%GetNmax(), params%hw, params%hw_target, params%hw_conversion)
-    close(runit)
-    open(runit,file=fut%val,status='old',form='unformatted',access='stream')
-    call ut%readf(jac, runit, jac%GetNmax(), params%hw, params%hw_target, params%hw_conversion)
     close(runit)
 
     call relspin%init(params%hw, Nmax, params%J2max_NNint)
@@ -1423,18 +1400,32 @@ contains
     call t%init(jac, jac, s%str("kinetic"))
     call tmp%init(jac, jac, s%str("kinetic"))
     call tmp%set(t2)
-    t%DMat = UT%DMat%T() * tmp%DMat * UT%DMat
+    if(params%renorm%val == 'bare') then
+      t%DMat = tmp%DMat
+    else
+      call ut%init(jac,jac,s%str("UT"))
+      open(runit,file=fut%val,status='old',form='unformatted',access='stream')
+      call ut%readf(jac, runit, jac%GetNmax(), params%hw, params%hw_target, params%hw_conversion)
+      close(runit)
+      t%DMat = UT%DMat%T() * tmp%DMat * UT%DMat
+      call ut%release()
+    end if
     call t_sub%init(jac, jac, s%str("kinetic"))
     call t_sub%set(t2_sub)
     t%DMat = t%DMat - (t_sub%DMat * 1.5d0)
     t%DMat = t%DMat + 0.5d0 * tmp%DMat
     if(params%hw_conversion) call t%FreqConv(jac%GetNmax(), jac%GetNmax(), params%hw, params%hw_target)
 
-    open(runit,file=fut%val,status='old',form='unformatted',access='stream')
     call v2%init(jac,jac,s%str("NNint"))
-    call v2%set(jac, jac, runit, runit, vnn, vnn_sub, &
-        & Nmax, Nmax, params%hw, params%hw_target, params%hw_conversion)
-    close(runit)
+    if(params%renorm%val == 'bare') then
+      call v2%set(jac, jac, op=vnn, opeff=vnn_sub, Nmax_bra=Nmax, Nmax_ket=Nmax, &
+          & hw_orig=params%hw, hw_target=params%hw_target, hw_conv=params%hw_conversion)
+    else
+      open(runit,file=fut%val,status='old',form='unformatted',access='stream')
+      call v2%set(jac, jac, runit, runit, vnn, vnn_sub, &
+          & Nmax, Nmax, params%hw, params%hw_target, params%hw_conversion)
+      close(runit)
+    end if
     call v3%init(jac,jac,s%str("NNNint"))
     v3%DMat = vtot%DMat - v2%DMat - t%DMat
 
@@ -1459,7 +1450,6 @@ contains
     call v2%fin()
     call v3%fin()
     call vtot%fin()
-    call ut%fin()
     call jac%fin()
   end subroutine check_norms_old
 

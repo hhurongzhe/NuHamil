@@ -375,7 +375,7 @@ contains
       integer, intent(in) :: loop
       type(ThreeBodyJacOpChanIso), pointer :: v
       type(str) :: opname
-      type(ThreeBodyJacIsoChan) :: chjac
+      type(ThreeBodyJacIsoChan), target :: chjac
       type(ThreeBodyJacOpChanIso) :: tmp, ut
       type(DMat) :: v3n_NAS
       real(8) :: LECs(5)
@@ -459,22 +459,22 @@ contains
             & chjac%GetNumberNAStates(), chjac%GetNmax(), iut_3nf, LECs)
       end if
       close(iut_3nf)
+      call tmp%init(chjac,chjac,opname)
       call tmp%Antisymmetrize(v3n_NAS)
       select case(params%Regulator%val)
       case("LNL","lnl","local-non-local","Local-Non-Local")
         call multiply_non_local_regulator_hospace(tmp%DMat, chjac, params)
       case default
       end select
-      ! bare operator -> effective operator
-      fut = ut%GetFileName(chjac,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
-      ex = s%isfile(fut, s%str('In set_three_body_jac_operator_isospin'))
-      open(iut, file=fut%val, form='unformatted', access='stream')
-      call UT%init(chjac, chjac, s%str('UT'))
-      call UT%readf(chjac, iut, chjac%GetNmax(), params%hw, &
-          &         params%hw_target, params%hw_conversion)
-      close(iut)
-      tmp%DMat = UT%DMat%T() * tmp%DMat * UT%DMat
-      call UT%release()
+      if(params%renorm%val /= 'bare') then
+        fut = ut%GetFileName(chjac,merge(params%hw,params%hw_target,params%hw_conversion),s%str("UT"),params,params%lambda)
+        open(iut, file=fut%val, status='old', form='unformatted', access='stream')
+        call UT%init(chjac, chjac, s%str('UT'))
+        call UT%readf(chjac, iut, chjac%GetNmax(), params%hw, params%hw_target, params%hw_conversion)
+        close(iut)
+        tmp%DMat = UT%DMat%T() * tmp%DMat * UT%DMat
+        call UT%release()
+      end if
       if(params%hw_conversion) call tmp%FreqConv(chjac%GetNmax(), chjac%GetNmax(), params%hw, params%hw_target)
       v%m(:,:) = tmp%m(:v%jacobi_ch_bra%GetNumberAStates(), :v%jacobi_ch_ket%GetNumberAStates())
       call tmp%release()

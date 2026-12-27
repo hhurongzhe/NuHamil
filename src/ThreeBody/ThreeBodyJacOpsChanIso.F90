@@ -210,7 +210,7 @@ contains
     use TwoBodyRelOpsIso
     class(ThreeBodyJacOpChanIso), intent(inout) :: this
     type(ThreeBodyJacIsoChan), intent(in) :: chbral, chketl
-    integer, intent(in) :: iutbra, iutket  ! unit number for three-body SRG unitary transformation
+    integer, optional, intent(in) :: iutbra, iutket  ! Omit both for bare operators.
     type(TwoBodyRelOpIso), intent(in) :: op, opeff
     integer, intent(in) :: Nmax_bra, Nmax_ket
     real(8), intent(in) :: hw_orig, hw_target
@@ -232,6 +232,7 @@ contains
       return
     end if
 
+    if(present(iutbra) .neqv. present(iutket)) error stop 'Missing three-body transformation unit'
     if(.not. op%reduced_me()) call set_three_body_evolved_scalar_isospin(&
         & this, chketl, iutbra, op, opeff, Nmax_ket, hw_orig, hw_target, hw_conv, subtract)
     if(op%reduced_me()) call set_three_body_evolved_tensor_isospin(&
@@ -291,9 +292,9 @@ contains
 
     jac => this%jacobi_ch_ket
     n_cut = jac%GetNumberAStates()
-    call scalar%init(jacl,jacl,this%opname)
     ti = omp_get_wtime()
     read(iusc) n
+    call scalar%init(jacl,jacl,this%opname)
     if(n/=size(scalar%m,1)) error stop "Wrong Jacobi matrix dimension"
     read(iusc) scalar%m
     call timer%Add(sy%str('Read from file'), omp_get_wtime() - ti)
@@ -828,7 +829,8 @@ contains
     class(ThreeBodyJacOpChanIso), intent(inout) :: this
     type(ThreeBodyJacIsoChan), intent(in) :: jacl
     type(TwoBodyRelOpIso), intent(in) :: op, opeff
-    integer, intent(in) :: iut, Nmax
+    integer, optional, intent(in) :: iut
+    integer, intent(in) :: Nmax
     real(8), intent(in) :: hw_orig, hw_target
     logical, intent(in) :: hw_conv
     logical, intent(in), optional :: subtract
@@ -844,19 +846,21 @@ contains
     north = jac%GetNumberAStates()
     nphys = jac%GetNumberNAStates()
     if(north < 1 .or. nphys < 1) return
-    call UT%init(jacl, jacl, s%str('UT'))
-    call UT%readf(jacl, iut, Nmax, hw_orig, hw_target, hw_conv)
 
     call op3%init(jacl,jacl,this%opname)
     call op3%set(op)
 
     call op3sub%init(jacl, jacl, this%opname)
     call op3sub%set(opeff)
-    op3%DMat = UT%DMat%T() * op3%DMat * UT%DMat
+    if(present(iut)) then
+      call UT%init(jacl, jacl, s%str('UT'))
+      call UT%readf(jacl, iut, Nmax, hw_orig, hw_target, hw_conv)
+      op3%DMat = UT%DMat%T() * op3%DMat * UT%DMat
+      call UT%release()
+    end if
     if( subtract_mode ) op3%DMat = op3%DMat - op3sub%DMat
     if(hw_conv) call op3%FreqConv(Nmax,Nmax,hw_orig,hw_target)
     this%m(:,:) = op3%m(:jac%GetNumberAStates(),:jac%GetNumberAStates())
-    call UT%release()
     call op3%release()
     call op3sub%release()
   end subroutine set_three_body_evolved_scalar_isospin
@@ -869,7 +873,8 @@ contains
     class(ThreeBodyJacOpChanIso), intent(inout) :: this
     type(ThreeBodyJacIsoChan), intent(in) :: chbral, chketl
     type(TwoBodyRelOpIso), intent(in) :: op, opeff
-    integer, intent(in) :: iutbra, iutket, Nmax_bra, Nmax_ket
+    integer, optional, intent(in) :: iutbra, iutket
+    integer, intent(in) :: Nmax_bra, Nmax_ket
     real(8), intent(in) :: hw_orig, hw_target
     logical, intent(in) :: hw_conv
     logical, intent(in), optional :: subtract
@@ -890,25 +895,25 @@ contains
     if(northb < 1 .or. nphysb < 1) return
     if(northk < 1 .or. nphysk < 1) return
 
-    call UTb%init(chbral, chbral, s%str('UT'))
-    call UTb%readf(chbral, iutbra, Nmax_bra, hw_orig, hw_target, hw_conv)
-
-    if( iutbra == iutket ) then
-      UTk = UTb
-    else
-      call UTk%init(chketl, chketl, s%str('UT'))
-      call UTk%readf(chketl, iutket, Nmax_ket, hw_orig, hw_target, hw_conv)
-    end if
-
     call op3%init(chbral, chketl, this%opname)
     call op3%set(op)
 
     call op3sub%init(chbral, chketl, this%opname)
     call op3sub%set(opeff)
-    op3%DMat = UTb%DMat%T() * op3%DMat * UTk%DMat
+    if(present(iutbra)) then
+      call UTb%init(chbral, chbral, s%str('UT'))
+      call UTb%readf(chbral, iutbra, Nmax_bra, hw_orig, hw_target, hw_conv)
+      if(iutbra == iutket) then
+        op3%DMat = UTb%DMat%T() * op3%DMat * UTb%DMat
+      else
+        call UTk%init(chketl, chketl, s%str('UT'))
+        call UTk%readf(chketl, iutket, Nmax_ket, hw_orig, hw_target, hw_conv)
+        op3%DMat = UTb%DMat%T() * op3%DMat * UTk%DMat
+        call UTk%release()
+      end if
+      call UTb%release()
+    end if
     if( subtract_mode ) op3%DMat = op3%DMat - op3sub%DMat
-    call UTb%release()
-    call UTk%release()
     call op3sub%release()
     if(hw_conv) call op3%FreqConv(Nmax_bra,Nmax_ket,hw_orig,hw_target)
     this%m(:,:) = op3%m(:chbra%GetNumberAStates(), :chket%GetNumberAStates())
@@ -1111,9 +1116,8 @@ contains
     read(u,iostat=ios) dim
     if(ios/=0) error stop 'Unreadable Jacobi cache header'
     close(u)
-    ! Older caches may have a trailing 64-byte tag. Ignore its contents.
     expected = 4_8 + 8_8*dim*dim
-    if(dim/=ms%GetNumberAStates().or.(bytes/=expected.and.bytes/=expected+64_8)) then
+    if(dim /= ms%GetNumberAStates() .or. bytes /= expected) then
       write(*,*) 'Invalid Jacobi cache size: ',f%val
       error stop 'Incomplete or incompatible Jacobi cache'
     end if
