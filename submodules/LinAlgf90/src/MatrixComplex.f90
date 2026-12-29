@@ -47,34 +47,24 @@ contains
   subroutine iniM(a, m, n)
     class(CMat), intent(inout) :: a
     integer(kp), intent(in) :: m,n
-    if(allocated(a%m)) call a%fin()
-    if(m < 1 .or. n < 1) return
-    a%n_row = m
-    a%n_col = n
+    if(allocated(a%m)) deallocate(a%m)
+    a%n_row = max(0,m)
+    a%n_col = max(0,n)
     allocate(a%m(a%n_row,a%n_col))
   end subroutine iniM
 
   subroutine zeros(a, m, n)
     class(CMat), intent(inout) :: a
     integer(kp), intent(in) :: m,n
-    if(allocated(a%m)) call a%fin()
-    if(m < 1 .or. n < 1) return
-    a%n_row = m
-    a%n_col = n
-    allocate(a%m(a%n_row,a%n_col))
-    a%m = (0.d0,0.d0)
+    call a%ini(m,n)
+    a%m(:,:) = (0.d0,0.d0)
   end subroutine zeros
 
   subroutine eye(a, n)
     class(CMat), intent(inout) :: a
     integer(kp), intent(in) :: n
     integer(kp) :: i
-    if(allocated(a%m)) call a%fin()
-    if(n < 1) return
-    a%n_row = n
-    a%n_col = n
-    allocate(a%m(a%n_row,a%n_col))
-    a%m = 0.d0
+    call a%zeros(n,n)
     do i = 1, n
       a%m(i,i) = (1.d0, 0.d0)
     end do
@@ -90,14 +80,13 @@ contains
   subroutine MatrixCopyC(b, a)
     type(CMat), intent(inout) :: b
     type(CMat), intent(in) :: a
-    integer(kp) :: m, n, i
-    m = a%n_row
-    n = a%n_col
-    if(m < 1 .or. n < 1) return
-    call b%Ini(m,n)
-    do i = 1, n
-      call zcopy(m, a%m(:,i), 1, b%m(:,i), 1)
-    end do
+    if(allocated(a%m)) then
+      b%m = a%m
+      b%n_row = size(b%m,1)
+      b%n_col = size(b%m,2)
+    else
+      call b%ini(0,0)
+    end if
   end subroutine MatrixCopyC
 
   type(CMat) function MatrixProductC(a, b) result(c)
@@ -106,11 +95,14 @@ contains
     m = a%n_row
     k = a%n_col
     if(a%n_col /= b%n_row) then
-      write(*, '(a)') 'Error in MatrixProduct'
-      stop
+      write(error_unit, '(a)') 'Error in MatrixProduct'
+      stop 1
     end if
     n = b%n_col
-    if(m < 1 .or. n < 1) return
+    if(min(m,n,k) < 1) then
+      call c%zeros(m,n)
+      return
+    end if
     call c%Ini(m,n)
     call zgemm('n','n',m,n,k,(1.d0,0.d0),a%m,m,b%m,k,(0.d0,0.d0),c%m,m)
   end function MatrixProductC
@@ -119,13 +111,13 @@ contains
     type(CMat), intent(in) :: a, b
     integer(kp) :: m, n, i
     if(a%n_row /= b%n_row .or. a%n_col /= b%n_col) then
-      write(*, '(a)') 'Error in MatrixSumC'
-      stop
+      write(error_unit, '(a)') 'Error in MatrixSumC'
+      stop 1
     end if
     m = a%n_row
     n = a%n_col
-    if(m < 1 .or. n < 1) return
     call MatrixCopyC(c, a)
+    if(m < 1 .or. n < 1) return
     do i = 1, n
       call zaxpy(m, (1.d0,0.d0), b%m(:,i), 1, c%m(:,i), 1)
     end do
@@ -135,13 +127,13 @@ contains
     type(CMat), intent(in) :: a, b
     integer(kp) :: m, n, i
     if(a%n_row /= b%n_row .or. a%n_col /= b%n_col) then
-      write(*, '(a)') 'Error in MatrixSubtractC'
-      stop
+      write(error_unit, '(a)') 'Error in MatrixSubtractC'
+      stop 1
     end if
     m = a%n_row
     n = a%n_col
-    if(m < 1 .or. n < 1) return
     call MatrixCopyC(c, a)
+    if(m < 1 .or. n < 1) return
     do i = 1, n
       call zaxpy(m, (-1.d0,0.d0), b%m(:,i), 1, c%m(:,i), 1)
     end do
@@ -153,8 +145,8 @@ contains
     integer(kp) :: m, n, i
     m = b%n_row
     n = b%n_col
-    if(m < 1 .or. n < 1) return
     call MatrixCopyC(c, b)
+    if(m < 1 .or. n < 1) return
     do i = 1, n
       call zscal(m, a, c%m(:,i), 1)
     end do
@@ -166,8 +158,8 @@ contains
     integer(kp) :: m, n, i
     m = b%n_row
     n = b%n_col
-    if(m < 1 .or. n < 1) return
     call MatrixCopyC(c, b)
+    if(m < 1 .or. n < 1) return
     do i = 1, n
       call zscal(m, a, c%m(:,i), 1)
     end do
@@ -180,8 +172,8 @@ contains
     integer(kp) :: m, n, i
     m = b%n_row
     n = b%n_col
-    if(m < 1 .or. n < 1) return
     call MatrixCopyC(c, b)
+    if(m < 1 .or. n < 1) return
     aa = 1.d0 / a
     do i = 1, n
       call zscal(m, aa, c%m(:,i), 1)
@@ -193,8 +185,8 @@ contains
     integer(kp) :: n, m
     m = a%n_row
     n = a%n_col
-    if(m < 1 .or. n < 1) return
     call b%Ini(n,m)
+    if(m < 1 .or. n < 1) return
     b%M = transpose(a%M)
   end function Trans
 
@@ -203,34 +195,39 @@ contains
     integer(kp) :: n, m
     m = a%n_row
     n = a%n_col
+    call b%Ini(m,n)
     if(m < 1 .or. n < 1) return
-    call b%Ini(n,m)
     b%M = conjg(a%M)
   end function ComplexConjugate
 
   type(CMat) function HermiteConjugate(a) result(b)
     class(CMat), intent(in) :: a
-    if(a%n_row<1 .or. a%n_col<1) return
-    b = a%C()
-    b = b%T()
+    b = a%T()
+    b%m = conjg(b%m)
   end function HermiteConjugate
 
   type(CMat) function inverse(r) result(s)
     class(CMat), intent(in) :: r
-    complex(dp), allocatable :: a(:,:)
     complex(dp), allocatable :: work(:)
+    complex(dp) :: query(1)
     integer(kp), allocatable :: ipvt(:)
     integer(kp) :: info, n
     n = r%n_row
-    if(n < 1) return
-    call s%Ini(n,n)
-    allocate(work(n*n),ipvt(n))
-    allocate(a(n,n))
-    a = r%m
-    call zgetrf(n,n,a,n,ipvt,info)
-    call zgetri(n,a,n,ipvt,work,n**2,info)
-    s%m = a
-    deallocate(a,work,ipvt)
+    if(n /= r%n_col .or. n < 1) then
+      call s%ini(0,0)
+      return
+    end if
+    call MatrixCopyC(s,r)
+    allocate(ipvt(n))
+    call zgetrf(n,n,s%m,n,ipvt,info)
+    if(info == 0) then
+      call zgetri(n,s%m,n,ipvt,query,-1,info)
+      call check_lapack('zgetri workspace query',info)
+      allocate(work(int(query(1))))
+      call zgetri(n,s%m,n,ipvt,work,size(work),info)
+    end if
+    ! Never expose partial LU factors as an inverse.
+    if(info /= 0) call s%ini(0,0)
   end function inverse
 
   complex(dp) function Det(r) result(d)
@@ -238,15 +235,14 @@ contains
     integer(kp) :: n, i, info
     complex(dp), allocatable :: a(:,:)
     integer(kp), allocatable :: ipiv(:)
+    d = (0.d0,0.d0)
     n = r%n_row
-    if(n < 1) return
+    if(n /= r%n_col .or. n < 1) return
     allocate(ipiv(n), a(n,n))
     a = r%m
     call zgetrf(n, n, a, n, ipiv, info)
-    if(info /= 0) then
-      write(*,'(a, i3)') "error in det: info = ", info
-      stop
-    end if
+    if(info > 0) return  ! Singular factorization.
+    call check_lapack('zgetrf',info)
     d = 1.d0
     do i = 1, n
       if(ipiv(i) .ne. i) then
@@ -264,16 +260,16 @@ contains
     character(*), intent(in), optional :: msg
     logical, intent(in), optional :: binary
     logical :: bin
-    character(12) :: cfmt
+    character(32) :: cfmt
     integer(kp) :: i, j, n, m, unt
 
     if(this%n_row<1 .or. this%n_col<1) return
 
-    if(present(iunit)) then; unt = iunit
-    else; unt = 6; end if
+    unt = 6
+    if(present(iunit)) unt = iunit
 
-    if(present(binary)) then; bin = binary
-    else; bin = .false.; end if
+    bin = .false.
+    if(present(binary)) bin = binary
 
     if(bin) then
       write(unt) this%m
@@ -282,8 +278,7 @@ contains
       n = this%n_row
       m = this%n_col
       if(unt == 6) then
-        cfmt = '( xf10.4)'
-        write(cfmt(2:3), '(I2)') m
+        write(cfmt,'("(",i0,"f10.4)")') m
         write(unt,'(a)') 'Real:'
         do i=1,n
           write(unt,cfmt) dble(this%m(i,:))
@@ -309,7 +304,14 @@ contains
     integer(kp) :: m, n
     m = m2 - m1 + 1
     n = n2 - n1 + 1
-    if(m < 1 .or. n < 1) return
+    if(m < 1 .or. n < 1) then
+      call r%ini(m,n)
+      return
+    end if
+    if(m1 < 1 .or. m2 > this%n_row .or. n1 < 1 .or. n2 > this%n_col) then
+      write(error_unit,'(a)') 'Error in matrix block: index out of bounds'
+      stop 1
+    end if
     call r%ini(m,n)
     r%m(:,:) = this%m(m1:m2,n1:n2)
   end function block_cmat
@@ -320,8 +322,8 @@ contains
     integer(kp), intent(in) :: m, n
     integer(kp) :: i
     type(CVec) :: v
-    if(m < 1 .or. n < 1) return
     call mat%ini(m,n)
+    if(m < 1 .or. n < 1) return
     do i = 1, n
       call v%Random(m)
       mat%m(:,i) = v%v(:)
@@ -335,7 +337,6 @@ contains
     type(CVec), intent(in) :: a
     integer(kp) :: n, i
     n = a%n_size
-    if(n < 1) return
     call b%zeros(n,n)
     do i = 1, n
       b%M(i,i) = a%V(i)

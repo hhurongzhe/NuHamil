@@ -44,32 +44,24 @@ contains
   subroutine iniM(a, m, n)
     class(SMat), intent(inout) :: a
     integer(kp), intent(in) :: m,n
-    if(allocated(a%m)) call a%fin()
-    if(m < 1 .or. n < 1) return
-    a%n_row = m
-    a%n_col = n
+    if(allocated(a%m)) deallocate(a%m)
+    a%n_row = max(0,m)
+    a%n_col = max(0,n)
     allocate(a%m(a%n_row,a%n_col))
   end subroutine iniM
 
   subroutine zeros(a, m, n)
     class(SMat), intent(inout) :: a
     integer(kp), intent(in) :: m,n
-    if(allocated(a%m)) call a%fin()
-    if(m < 1 .or. n < 1) return
     call a%ini(m,n)
-    a%m = 0.0
+    a%m(:,:) = 0.0
   end subroutine zeros
 
   subroutine eye(a, n)
     class(SMat), intent(inout) :: a
     integer(kp), intent(in) :: n
     integer(kp) :: i
-    if(allocated(a%m)) call a%fin()
-    if(n < 1) return
-    a%n_row = n
-    a%n_col = n
-    allocate(a%m(a%n_row,a%n_col))
-    a%m(:,:) = 0.d0
+    call a%zeros(n,n)
     do i = 1, n
       a%m(i,i) = 1.0
     end do
@@ -85,14 +77,13 @@ contains
   subroutine MatrixCopyS(b, a)
     type(SMat), intent(inout) :: b
     type(SMat), intent(in) :: a
-    integer(kp) :: m, n, i
-    m = a%n_row
-    n = a%n_col
-    if(m < 1 .or. n < 1) return
-    call b%Ini(m,n)
-    do i = 1, n
-      call dcopy(m, a%m(:,i), 1, b%m(:,i), 1)
-    end do
+    if(allocated(a%m)) then
+      b%m = a%m
+      b%n_row = size(b%m,1)
+      b%n_col = size(b%m,2)
+    else
+      call b%ini(0,0)
+    end if
   end subroutine MatrixCopyS
 
   type(SMat) function MatrixProductS(a, b) result(c)
@@ -101,11 +92,14 @@ contains
     m = a%n_row
     k = a%n_col
     if(a%n_col /= b%n_row) then
-      write(*, '(a)') 'Error in MatrixProduct'
-      stop
+      write(error_unit, '(a)') 'Error in MatrixProduct'
+      stop 1
     end if
     n = b%n_col
-    if(m < 1 .or. n < 1) return
+    if(min(m,n,k) < 1) then
+      call c%zeros(m,n)
+      return
+    end if
     call c%Ini(m,n)
     call sgemm('n','n',m,n,k,1.0,a%m,m,b%m,k,0.0,c%m,m)
   end function MatrixProductS
@@ -114,13 +108,13 @@ contains
     type(SMat), intent(in) :: a, b
     integer(kp) :: m, n, i
     if(a%n_row /= b%n_row .or. a%n_col /= b%n_col) then
-      write(*, '(a)') 'Error in MatrixSumS'
-      stop
+      write(error_unit, '(a)') 'Error in MatrixSumS'
+      stop 1
     end if
     m = a%n_row
     n = a%n_col
-    if(m < 1 .or. n < 1) return
     call MatrixCopyS(c, a)
+    if(m < 1 .or. n < 1) return
     do i = 1, n
       call saxpy(m, 1.0, b%m(:,i), 1, c%m(:,i), 1)
     end do
@@ -130,13 +124,13 @@ contains
     type(SMat), intent(in) :: a, b
     integer(kp) :: m, n, i
     if(a%n_row /= b%n_row .or. a%n_col /= b%n_col) then
-      write(*, '(a)') 'Error in MatrixSubtractS'
-      stop
+      write(error_unit, '(a)') 'Error in MatrixSubtractS'
+      stop 1
     end if
     m = a%n_row
     n = a%n_col
-    if(m < 1 .or. n < 1) return
     call MatrixCopyS(c, a)
+    if(m < 1 .or. n < 1) return
     do i = 1, n
       call saxpy(m, -1.0, b%m(:,i), 1, c%m(:,i), 1)
     end do
@@ -148,8 +142,8 @@ contains
     integer(kp) :: m, n, i
     m = b%n_row
     n = b%n_col
-    if(m < 1 .or. n < 1) return
     call MatrixCopyS(c, b)
+    if(m < 1 .or. n < 1) return
     do i = 1, n
       call sscal(m, a, c%m(:,i), 1)
     end do
@@ -161,8 +155,8 @@ contains
     integer(kp) :: m, n, i
     m = b%n_row
     n = b%n_col
-    if(m < 1 .or. n < 1) return
     call MatrixCopyS(c, b)
+    if(m < 1 .or. n < 1) return
     do i = 1, n
       call sscal(m, a, c%m(:,i), 1)
     end do
@@ -174,8 +168,8 @@ contains
     integer(kp) :: m, n, i
     m = b%n_row
     n = b%n_col
-    if(m < 1 .or. n < 1) return
     call MatrixCopyS(c, b)
+    if(m < 1 .or. n < 1) return
     do i = 1, n
       call sscal(m, 1.0 / a, c%m(:,i), 1)
     end do
@@ -186,27 +180,33 @@ contains
     integer(kp) :: n, m
     m = a%n_row
     n = a%n_col
-    if(m < 1 .or. n < 1) return
     call b%Ini(n,m)
+    if(m < 1 .or. n < 1) return
     b%M = transpose(a%M)
   end function Trans
 
   type(SMat) function inverse(r) result(s)
     class(SMat), intent(in) :: r
-    real(sp), allocatable :: a(:,:)
     real(sp), allocatable :: work(:)
+    real(sp) :: query(1)
     integer(kp), allocatable :: ipvt(:)
     integer(kp) :: info, n
     n = r%n_row
-    if(n < 1) return
-    call s%Ini(n,n)
-    allocate(work(n*n),ipvt(n))
-    allocate(a(n,n))
-    a = r%m
-    call sgetrf(n,n,a,n,ipvt,info)
-    call sgetri(n,a,n,ipvt,work,n**2,info)
-    s%m = a
-    deallocate(a,work,ipvt)
+    if(n /= r%n_col .or. n < 1) then
+      call s%ini(0,0)
+      return
+    end if
+    call MatrixCopyS(s,r)
+    allocate(ipvt(n))
+    call sgetrf(n,n,s%m,n,ipvt,info)
+    if(info == 0) then
+      call sgetri(n,s%m,n,ipvt,query,-1,info)
+      call check_lapack('sgetri workspace query',info)
+      allocate(work(int(query(1))))
+      call sgetri(n,s%m,n,ipvt,work,size(work),info)
+    end if
+    ! Never expose partial LU factors as an inverse.
+    if(info /= 0) call s%ini(0,0)
   end function inverse
 
   real(sp) function Det(r) result(d)
@@ -214,16 +214,14 @@ contains
     integer(kp) :: n, i, info
     real(sp), allocatable :: a(:,:)
     integer(kp), allocatable :: ipiv(:)
-    n = r%n_row
     d = 0.0
-    if(n < 1) return
+    n = r%n_row
+    if(n /= r%n_col .or. n < 1) return
     allocate(ipiv(n), a(n,n))
     a = r%m
     call sgetrf(n, n, a, n, ipiv, info)
-    if(info /= 0) then
-      write(*,'(a, i3)') "error in det: info = ", info
-      stop
-    end if
+    if(info > 0) return  ! Singular factorization.
+    call check_lapack('sgetrf',info)
     d = 1.0
     do i = 1, n
       if(ipiv(i) .ne. i) then
@@ -241,17 +239,17 @@ contains
     character(*), intent(in), optional :: msg
     logical, intent(in), optional :: binary
     logical :: bin
-    character(12) :: cfmt
+    character(32) :: cfmt
     integer(kp) :: i, j, n, m
     integer :: unt
 
     if(this%n_row<1 .or. this%n_col<1) return
 
-    if(present(iunit)) then; unt = iunit
-    else; unt = 6; end if
+    unt = 6
+    if(present(iunit)) unt = iunit
 
-    if(present(binary)) then; bin = binary
-    else; bin = .false.; end if
+    bin = .false.
+    if(present(binary)) bin = binary
 
     if(bin) then
       write(unt) this%m
@@ -260,8 +258,7 @@ contains
       n = this%n_row
       m = this%n_col
       if(unt == 6) then
-        cfmt = '( xf10.4)'
-        write(cfmt(2:3), '(I2)') m
+        write(cfmt,'("(",i0,"f10.4)")') m
         do i=1,n
           write(unt,cfmt) this%m(i,:)
         end do
@@ -282,7 +279,14 @@ contains
     integer(kp) :: m, n
     m = m2 - m1 + 1
     n = n2 - n1 + 1
-    if(m < 1 .or. n < 1) return
+    if(m < 1 .or. n < 1) then
+      call r%ini(m,n)
+      return
+    end if
+    if(m1 < 1 .or. m2 > this%n_row .or. n1 < 1 .or. n2 > this%n_col) then
+      write(error_unit,'(a)') 'Error in matrix block: index out of bounds'
+      stop 1
+    end if
     call r%ini(m,n)
     r%m(:,:) = this%m(m1:m2,n1:n2)
   end function block_SMat
@@ -308,7 +312,6 @@ contains
     type(SVec), intent(in) :: a
     integer(kp) :: n, i
     n = a%n_size
-    if(n < 1) return
     call b%zeros(n,n)
     do i = 1, n
       b%M(i,i) = a%V(i)

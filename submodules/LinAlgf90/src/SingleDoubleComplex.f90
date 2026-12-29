@@ -24,114 +24,96 @@ contains
   subroutine DVec2SVec(a,b)
     type(SVec), intent(out) :: a
     type(DVec), intent(in) :: b
-    integer :: n
-    n = size(b%v)
-    allocate(a%v(n))
+    call a%ini(b%n_size)
+    if(.not. allocated(b%v)) return
     a%v = real(b%v)
   end subroutine DVec2SVec
 
   subroutine SVec2DVec(a,b)
     type(DVec), intent(out) :: a
     type(SVec), intent(in) :: b
-    integer :: n
-    n = size(b%v)
-    allocate(a%v(n))
+    call a%ini(b%n_size)
+    if(.not. allocated(b%v)) return
     a%v = dble(b%v)
   end subroutine SVec2DVec
 
   subroutine SVec2CVec(a,b)
     type(CVec), intent(out) :: a
     type(SVec), intent(in) :: b
-    integer :: n
-    n = size(b%v)
-    call a%zeros(n)
+    call a%ini(b%n_size)
+    if(.not. allocated(b%v)) return
     a%v = dble(b%v)
   end subroutine SVec2CVec
 
   subroutine DVec2CVec(a,b)
     type(CVec), intent(out) :: a
     type(DVec), intent(in) :: b
-    integer :: n
-    n = size(b%v)
-    call a%zeros(n)
+    call a%ini(b%n_size)
+    if(.not. allocated(b%v)) return
     a%v = b%v
   end subroutine DVec2CVec
 
   subroutine CVec2DVecReal(a,b)
     type(DVec), intent(out) :: a
     type(CVec), intent(in) :: b
-    integer :: n
-    n = size(b%v)
-    call a%ini(n)
+    call a%ini(b%n_size)
+    if(.not. allocated(b%v)) return
     a%v = dble(b%v)
   end subroutine CVec2DVecReal
 
   subroutine CVec2SVecReal(a,b)
     type(SVec), intent(out) :: a
     type(CVec), intent(in) :: b
-    integer :: n
-    n = size(b%v)
-    call a%ini(n)
+    call a%ini(b%n_size)
+    if(.not. allocated(b%v)) return
     a%v = real(dble(b%v))
   end subroutine CVec2SVecReal
 
   subroutine DMat2SMat(a,b)
     type(SMat), intent(out) :: a
     type(DMat), intent(in) :: b
-    integer :: n, m
-    n = size(b%m,1)
-    m = size(b%m,2)
-    call a%ini(n,m)
+    call a%ini(b%n_row,b%n_col)
+    if(.not. allocated(b%m)) return
     a%m = real(b%m)
   end subroutine DMat2SMat
 
   subroutine SMat2DMat(a,b)
     type(DMat), intent(out) :: a
     type(SMat), intent(in) :: b
-    integer :: n, m
-    n = size(b%m,1)
-    m = size(b%m,2)
-    allocate(a%m(n,m))
+    call a%ini(b%n_row,b%n_col)
+    if(.not. allocated(b%m)) return
     a%m = dble(b%m)
   end subroutine SMat2DMat
 
   subroutine SMat2CMat(a,b)
     type(CMat), intent(out) :: a
     type(SMat), intent(in) :: b
-    integer :: n, m
-    n = size(b%m,1)
-    m = size(b%m,2)
-    call a%zeros(n,m)
+    call a%ini(b%n_row,b%n_col)
+    if(.not. allocated(b%m)) return
     a%m = dble(b%m)
   end subroutine SMat2CMat
 
   subroutine DMat2CMat(a,b)
     type(CMat), intent(out) :: a
     type(DMat), intent(in) :: b
-    integer :: n, m
-    n = size(b%m,1)
-    m = size(b%m,2)
-    call a%zeros(n,m)
+    call a%ini(b%n_row,b%n_col)
+    if(.not. allocated(b%m)) return
     a%m = dble(b%m)
   end subroutine DMat2CMat
 
   subroutine CMat2SMatReal(a,b)
     type(SMat), intent(out) :: a
     type(CMat), intent(in) :: b
-    integer :: n, m
-    n = size(b%m,1)
-    m = size(b%m,2)
-    call a%ini(n,m)
+    call a%ini(b%n_row,b%n_col)
+    if(.not. allocated(b%m)) return
     a%m = real(dble(b%m))
   end subroutine CMat2SMatReal
 
   subroutine CMat2DMatReal(a,b)
     type(DMat), intent(out) :: a
     type(CMat), intent(in) :: b
-    integer :: n, m
-    n = size(b%m,1)
-    m = size(b%m,2)
-    call a%ini(n,m)
+    call a%ini(b%n_row,b%n_col)
+    if(.not. allocated(b%m)) return
     a%m = dble(b%m)
   end subroutine CMat2DMatReal
 end module SingleDoubleComplex

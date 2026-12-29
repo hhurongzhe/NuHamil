@@ -237,30 +237,35 @@ contains
     type(TwoBodyLabPNChan), pointer :: chbra, chket
     integer :: ichbra, jbra, bra, a, b, bra_old, ia, ib
     integer :: ichket, jket, ket, c, d, ket_old, ic, id
-    type(SingleParticleOrbit), pointer :: oa, ob, oc, od
+    integer, allocatable :: old_idx(:)
+    type(SingleParticleOrbit), pointer :: orb
     real(8) :: time
     type(sys) :: s
 
     time = omp_get_wtime()
     call op%init( ms_new, this%GetOpName() )
 
+    ! The two spaces may differ in both orbit ordering and angular momentum cutoff.
+    allocate(old_idx(ms_new%sps%norbs))
+    old_idx = 0
     do bra = 1, ms_new%sps%norbs
-      oa => ms_new%sps%GetOrbit(bra)
-      if(2*oa%n + oa%l > this%ms%GetEmax()) cycle
+      orb => ms_new%sps%GetOrbit(bra)
+      if(orb%e > this%ms%GetEmax() .or. orb%l > this%ms%GetLmax()) cycle
+      old_idx(bra) = this%ms%sps%nljz2idx(orb%n, orb%l, orb%j, orb%z)
+    end do
+    do bra = 1, ms_new%sps%norbs
+      bra_old = old_idx(bra)
+      if(bra_old == 0) cycle
       do ket = 1, ms_new%sps%norbs
-        ob => ms_new%sps%GetOrbit(bra)
-        if(2*ob%n + ob%l > this%ms%GetEmax()) cycle
-
-        bra_old = this%ms%sps%nljz2idx(oa%n, oa%l, oa%j, oa%z)
-        ket_old = this%ms%sps%nljz2idx(ob%n, ob%l, ob%j, ob%z)
-
+        ket_old = old_idx(ket)
+        if(ket_old == 0) cycle
         op%OneBody%m(bra,ket) = this%OneBody%m(bra_old, ket_old)
       end do
     end do
 
     !$omp parallel
     !$omp do private( ichbra, ichket, chbra, chket, &
-    !$omp &  jbra, jket, bra, a, b, oa, ob, ket, c, d, oc, od, ia, ib, ic, id) schedule(dynamic)
+    !$omp &  jbra, jket, bra, a, b, ket, c, d, ia, ib, ic, id) schedule(dynamic)
     do ichbra = 1, ms_new%GetNumberChannels()
       do ichket = 1, ms_new%GetNumberChannels()
         if( op%MatCh(ichbra,ichket)%Zero ) cycle
@@ -272,23 +277,17 @@ contains
         do bra = 1, chbra%GetNumberStates()
           a = chbra%n2label1( bra )
           b = chbra%n2label2( bra )
-          oa => ms_new%sps%GetOrbit(a)
-          ob => ms_new%sps%GetOrbit(b)
-          if(2*oa%n + oa%l > this%ms%GetEmax()) cycle
-          if(2*ob%n + ob%l > this%ms%GetEmax()) cycle
-          if(2*oa%n + oa%l + 2*ob%n + ob%l > this%ms%GetE2max()) cycle
+          ia = old_idx(a)
+          ib = old_idx(b)
+          if(ia == 0 .or. ib == 0) cycle
+          if(ms_new%sps%orb(a)%e + ms_new%sps%orb(b)%e > this%ms%GetE2max()) cycle
           do ket = 1, chket%GetNumberStates()
             c = chket%n2label1( ket )
             d = chket%n2label2( ket )
-            oc => ms_new%sps%GetOrbit(c)
-            od => ms_new%sps%GetOrbit(d)
-            if(2*oc%n + oc%l > this%ms%GetEmax()) cycle
-            if(2*od%n + od%l > this%ms%GetEmax()) cycle
-            if(2*oc%n + oc%l + 2*od%n + od%l > this%ms%GetE2max()) cycle
-            ia = this%ms%sps%nljz2idx(oa%n, oa%l, oa%j, oa%z)
-            ib = this%ms%sps%nljz2idx(ob%n, ob%l, ob%j, ob%z)
-            ic = this%ms%sps%nljz2idx(oc%n, oc%l, oc%j, oc%z)
-            id = this%ms%sps%nljz2idx(od%n, od%l, od%j, od%z)
+            ic = old_idx(c)
+            id = old_idx(d)
+            if(ic == 0 .or. id == 0) cycle
+            if(ms_new%sps%orb(c)%e + ms_new%sps%orb(d)%e > this%ms%GetE2max()) cycle
             op%MatCh(ichbra,ichket)%m(bra,ket) = this%GetTBME(ia,ib,ic,id,Jbra,Jket)
           end do
         end do

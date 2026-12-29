@@ -1413,16 +1413,16 @@ contains
     if(interpolate)then
       !$ t1=omp_get_wtime()
       ! Move both spline solves onto each HO overlap (transpose solve).
-      ! Keep the original p-fast reshape used by the 4-D spline.
+      ! ipq = (ip-1)*nq + iq, so the first Fortran index is q.
       np=ms%Np
       nq=ms%Nq
       allocate(f1d(np*nq),ov(ms%Nalpha))
       f1d=0d0
-      call sp%init([k,k],[np,nq],[ms%Pmom(:)%p,ms%Qmom(:)%p],f1d)
-      Bp=sp%get_Bmatrix(1,kmesh)
-      Bq=sp%get_Bmatrix(2,kmesh)
-      pp=sp%get_Bmatrix(1,ms%Pmom(:)%p)
-      qq=sp%get_Bmatrix(2,ms%Qmom(:)%p)
+      call sp%init([k,k],[nq,np],[ms%Qmom(:)%p,ms%Pmom(:)%p],f1d,skip_solve=.true.)
+      Bq=sp%get_Bmatrix(1,kmesh)
+      Bp=sp%get_Bmatrix(2,kmesh)
+      qq=sp%get_Bmatrix(1,ms%Qmom(:)%p)
+      pp=sp%get_Bmatrix(2,ms%Pmom(:)%p)
       call sp%fin()
       !$omp parallel do private(nb,l12,l3,i,buf,aux,ipiv,info) schedule(dynamic)
       do chbra=1,ms%Nalpha
@@ -1431,19 +1431,19 @@ contains
         if(all(vmom%ch(chbra,:)%zero).and.all(vmom%ch(:,chbra)%zero))cycle
         l12=ms%alpha(chbra)%l12
         l3=ms%alpha(chbra)%l3
-        allocate(ov(chbra)%w(nb,ms%Npq),buf(np,nq),ipiv(max(np,nq)))
+        allocate(ov(chbra)%w(nb,ms%Npq),buf(nq,np),ipiv(max(np,nq)))
         call GetOverlapMomRegHO(ov(chbra)%w,transpose(Bp),transpose(Bq),ms%alpha(chbra)%n12,ms%alpha(chbra)%n3,l12,l3)
         do i=1,nb
-          buf=reshape(ov(chbra)%w(i,:),[np,nq])
+          buf=reshape(ov(chbra)%w(i,:),[nq,np])
+          aux=qq
+          call dgesv(nq,np,aux,nq,ipiv,buf,nq,info)
+          if(info/=0)error stop 'Singular 3NF spline system'
+          buf=transpose(buf)
           aux=pp
           call dgesv(np,nq,aux,np,ipiv,buf,np,info)
           if(info/=0)error stop 'Singular 3NF spline system'
           buf=transpose(buf)
-          aux=qq
-          call dgesv(nq,np,aux,nq,ipiv,buf,nq,info)
-          if(info/=0)error stop 'Singular 3NF spline system'
-          ov(chbra)%w(i,:)=reshape(transpose(buf),[np*nq])
-          buf=transpose(buf)
+          ov(chbra)%w(i,:)=reshape(buf,[np*nq])
         end do
         deallocate(buf,aux,ipiv)
       end do

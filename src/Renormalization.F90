@@ -727,7 +727,13 @@ contains
     ti = omp_get_wtime()
 
     n = ndim_ex + npdim + nqdim
-    if(npdim < 1 .or. nqdim < 1) return
+    if(npdim == 0 .or. nqdim == 0) then
+      ! With no P-Q coupling the transformation is the identity.
+      call this%S%zeros(n,n)
+      call this%expS%eye(n)
+      this%H = h
+      return
+    end if
     n = npdim + nqdim
     call hwork%ini(n,n)
     hwork%m(:,:) = h%m(ndim_ex+1:, ndim_ex+1:)
@@ -735,8 +741,8 @@ contains
     call sol%DiagSym(hwork)
     omg = Omega_LeeSuzuki(sol%vec, n, npdim, nqdim, info)
     call hwork%fin()
-    if(info .ne. 0) return
     call sol%fin()
+    if(info /= 0) error stop 'Lee-Suzuki: singular or ill-conditioned P-space overlap'
     this%S = Omega2S(ndim_ex, npdim, nqdim, omg)
     call omg%fin()
     this%expS = exp(this%S)
@@ -749,7 +755,7 @@ contains
       integer(4), intent(out) :: info
       real(8), allocatable :: povlap(:)
       integer, allocatable :: lgt(:)
-      real(8) :: ovlap
+      real(8) :: ovlap, det
       type(DMat) :: a, ainv, ww_qp
       integer(4) :: i, j, k
       info = 0
@@ -784,14 +790,19 @@ contains
         end do
       end do
 
-      if(abs(a%Det()) < 1.d-8) then
+      det = a%Det()
+      if(abs(det) < 1.d-8) then
         info = 1
-        write(*,'(a, es18.6)') "in Omega_LeeSuzuki, linear dependence is not preserved: Det = ", a%Det()
+        write(*,'(a, es18.6)') "Lee-Suzuki P-space overlap determinant = ", det
         deallocate(povlap, lgt)
         call a%fin(); call ww_qp%fin()
         return
       end if
       ainv = a%Inv()
+      if(ainv%n_row /= npdim) then
+        info = 1
+        return
+      end if
       omg = ww_qp * ainv
       deallocate(povlap, lgt)
     end function Omega_LeeSuzuki
@@ -805,7 +816,7 @@ contains
       integer(4) :: i, j
 
       a = omg%T() * omg
-      call S%ini(nex + np + nq, nex + np + nq)
+      call S%zeros(nex + np + nq, nex + np + nq)
       call sol%Init(a); call sol%DiagSym(a)
       call frac%ini(np)
       do i = 1, np

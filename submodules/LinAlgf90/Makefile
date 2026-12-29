@@ -9,7 +9,6 @@ INSTLDIR=./
 #--------------------------------------------------
 FDEP=makedepf90
 FC=gfortran
-# NOTE -ff2c option is needed in complex dot product
 LIBS=-llapack -lblas
 
 OMP=-fopenmp
@@ -78,7 +77,7 @@ $(TARGET): $(OBJS)
 $(OBJDIR)/%.o:$(SRCDIR)/%.F90
 	$(FC) $(FFLAGS) $(OMP) $(FDFLAGS) -J$(MODDIR) -o $@ -c $<
 $(OBJDIR)/%.o:$(SRCDIR)/%.f90
-	$(FC) $(FFLAGS) -ff2c $(OMP) $(FDFLAGS) -J$(MODDIR) -o $@ -c $<
+	$(FC) $(FFLAGS) $(OMP) $(FDFLAGS) -J$(MODDIR) -o $@ -c $<
 $(OBJDIR)/%.o:$(SRCMAIN)
 	$(FC) $(FFLAGS) $(OMP) $(FDFLAGS) -J$(MODDIR) -o $@ -c $<
 

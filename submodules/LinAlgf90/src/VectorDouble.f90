@@ -39,7 +39,7 @@ contains
     class(DVec), intent(inout) :: a
     integer(kp), intent(in) :: n
     if(allocated(a%V)) deallocate(a%V)
-    a%n_size = n
+    a%n_size = max(0,n)
     allocate(a%V(a%n_size))
   end subroutine IniV
 
@@ -59,23 +59,24 @@ contains
   subroutine VectorCopyD(b, a)
     type(DVec), intent(inout) :: b
     type(DVec), intent(in) :: a
-    integer(kp) :: n
-    n = a%n_size
-    if(n < 1) return
-    call b%Ini(n)
-    call dcopy(n, a%v, 1, b%v, 1)
+    if(allocated(a%v)) then
+      b%v = a%v
+      b%n_size = size(b%v)
+    else
+      call b%ini(0)
+    end if
   end subroutine VectorCopyD
 
   type(DVec) function VectorSumD(a, b) result(c)
     type(DVec), intent(in) :: a, b
     integer(kp) :: n
     if(a%n_size /= b%n_size) then
-      write(*,'(a)') 'Error in DVectorSum'
-      stop
+      write(error_unit,'(a)') 'Error in DVectorSum'
+      stop 1
     end if
     n = a%n_size
-    if(n < 1) return
     call VectorCopyD(c, a)
+    if(n < 1) return
     call daxpy(n, 1.d0, b%v, 1, c%v, 1)
   end function VectorSumD
 
@@ -83,12 +84,12 @@ contains
     type(DVec), intent(in) :: a, b
     integer(kp) :: n
     if(a%n_size /= b%n_size) then
-      write(*,'(a)') 'Error in DVectorSubtract'
-      stop
+      write(error_unit,'(a)') 'Error in DVectorSubtract'
+      stop 1
     end if
     n = a%n_size
-    if(n < 1) return
     call VectorCopyD(c, a)
+    if(n < 1) return
     call daxpy(n, -1.d0, b%v, 1, c%v, 1)
   end function VectorSubtractD
 
@@ -97,8 +98,8 @@ contains
     real(dp), intent(in) :: b
     integer(kp) :: n
     n = a%n_size
-    if(n < 1) return
     call VectorCopyD(c, a)
+    if(n < 1) return
     call dscal(n, b, c%v, 1)
   end function VectorScaleRD
 
@@ -107,8 +108,8 @@ contains
     real(dp), intent(in) :: b
     integer(kp) :: n
     n = a%n_size
-    if(n < 1) return
     call VectorCopyD(c, a)
+    if(n < 1) return
     call dscal(n, b, c%v, 1)
   end function VectorScaleLD
 
@@ -117,8 +118,8 @@ contains
     real(dp), intent(in) :: b
     integer(kp) :: n
     n = a%n_size
-    if(n < 1) return
     call VectorCopyD(c, a)
+    if(n < 1) return
     call dscal(n, 1.d0 / b, c%v, 1)
   end function VectorDivideD
 
@@ -127,8 +128,8 @@ contains
     integer(kp) :: n
     real(dp) :: ddot
     if(a%n_size /= b%n_size) then
-      write(*,'(a)') 'Error in InnerProduct'
-      stop
+      write(error_unit,'(a)') 'Error in InnerProduct'
+      stop 1
     end if
     n = a%n_size
     c = 0.d0
@@ -164,11 +165,12 @@ contains
     logical, intent(in), optional :: binary
     logical :: bin
 
-    if(present(iunit)) then; unt = iunit
-    else; unt = 6; end if
+    if(this%n_size < 1) return
+    unt = 6
+    if(present(iunit)) unt = iunit
 
-    if(present(binary)) then; bin = binary
-    else; bin = .false.; end if
+    bin = .false.
+    if(present(binary)) bin = binary
 
     if(bin) then
       write(unt) this%v
@@ -188,14 +190,19 @@ contains
   subroutine GetRandomVector(v, n, dist)
     ! idist = 1: uniform (0, 1)
     ! idist = 2: uniform (-1, 1)
-    ! idist = 3: normal (-1, 1)
+    ! idist = 3: standard normal
     class(DVec), intent(inout) :: v
     integer(kp), intent(in) :: n
     integer(kp), intent(in), optional :: dist
-    integer(kp) :: idist = 3
-    if(n < 1) return
-    if(present(dist)) idist = dist
+    integer(kp) :: idist
     call v%ini(n)
+    if(n < 1) return
+    idist = 3
+    if(present(dist)) idist = dist
+    if(idist < 1 .or. idist > 3) then
+      write(error_unit,'(a)') 'Error in GetRandomVector: invalid distribution'
+      stop 1
+    end if
     call dlarnv(idist, iseed, n, v%v)
   end subroutine GetRandomVector
 
@@ -204,8 +211,15 @@ contains
     type(DVec) :: r
     integer(kp), intent(in) :: n1, n2
     integer(kp) :: n
+    if(n2 < n1) then
+      call r%ini(0)
+      return
+    end if
+    if(n1 < 1 .or. n2 > this%n_size) then
+      write(error_unit,'(a)') 'Error in vector block: index out of bounds'
+      stop 1
+    end if
     n = n2 - n1 + 1
-    if(n < 1) return
     call r%ini(n)
     r%v(:) = this%v(n1:n2)
   end function block_dvec

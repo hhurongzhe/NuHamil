@@ -39,20 +39,16 @@ contains
   subroutine IniV(a, n)
     class(CVec), intent(inout) :: a
     integer(kp), intent(in) :: n
-    if(n < 1) return
     if(allocated(a%V)) deallocate(a%V)
-    a%n_size = n
+    a%n_size = max(0,n)
     allocate(a%V(a%n_size))
   end subroutine IniV
 
   subroutine zeros(a, n)
     class(CVec), intent(inout) :: a
     integer(kp), intent(in) :: n
-    if(allocated(a%V)) deallocate(a%V)
-    if(n < 1) return
-    a%n_size = n
-    allocate(a%V(a%n_size))
-    a%V(:) = (0.d0,0.d0)
+    call a%ini(n)
+    a%v(:) = (0.d0,0.d0)
   end subroutine zeros
 
   subroutine FinV(a)
@@ -64,23 +60,24 @@ contains
   subroutine VectorCopyC(b, a)
     type(CVec), intent(inout) :: b
     type(CVec), intent(in) :: a
-    integer(kp) :: n
-    n = a%n_size
-    if(n < 1) return
-    call b%Ini(n)
-    call zcopy(n, a%v, 1, b%v, 1)
+    if(allocated(a%v)) then
+      b%v = a%v
+      b%n_size = size(b%v)
+    else
+      call b%ini(0)
+    end if
   end subroutine VectorCopyC
 
   type(CVec) function VectorSumC(a, b) result(c)
     type(CVec), intent(in) :: a, b
     integer(kp) :: n
     if(a%n_size /= b%n_size) then
-      write(*,'(a)') 'Error in DVectorSum'
-      stop
+      write(error_unit,'(a)') 'Error in CVectorSum'
+      stop 1
     end if
     n = a%n_size
-    if(n < 1) return
     call VectorCopyC(c,a)
+    if(n < 1) return
     call zaxpy(n, (1.d0,0.d0), b%v, 1, c%v, 1)
   end function VectorSumC
 
@@ -88,12 +85,12 @@ contains
     type(CVec), intent(in) :: a, b
     integer(kp) :: n
     if(a%n_size /= b%n_size) then
-      write(*,'(a)') 'Error in DVectorSubtract'
-      stop
+      write(error_unit,'(a)') 'Error in CVectorSubtract'
+      stop 1
     end if
     n = a%n_size
-    if(n < 1) return
     call VectorCopyC(c,a)
+    if(n < 1) return
     call zaxpy(n, (-1.d0,0.d0), b%v, 1, c%v, 1)
   end function VectorSubtractC
 
@@ -102,8 +99,8 @@ contains
     complex(dp), intent(in) :: b
     integer(kp) :: n
     n = a%n_size
-    if(n < 1) return
     call VectorCopyC(c,a)
+    if(n < 1) return
     call zscal(n, b, c%v, 1)
   end function VectorScaleRC
 
@@ -113,8 +110,8 @@ contains
     complex(dp), intent(in) :: b
     integer(kp) :: n
     n = a%n_size
-    if(n < 1) return
     call VectorCopyC(c,a)
+    if(n < 1) return
     call zscal(n, b, c%v, 1)
   end function VectorScaleLC
 
@@ -124,8 +121,8 @@ contains
     complex(dp) :: bb
     integer(kp) :: n
     n = a%n_size
-    if(n < 1) return
     call VectorCopyC(c,a)
+    if(n < 1) return
     bb = 1.d0/b
     call zscal(n, bb, c%v, 1)
   end function VectorDivideC
@@ -134,19 +131,19 @@ contains
     class(CVec), intent(in) :: a
     integer(kp) :: n
     n = a%n_size
-    if(n < 1) return
     call b%ini(n)
+    if(n < 1) return
     b%v = conjg(a%v)
   end function ComplexConjugate
 
-  real(dp) function InnerProductC(a, b) result(c)
+  complex(dp) function InnerProductC(a, b) result(c)
     type(CVec), intent(in) :: a, b
     integer(kp) :: n
-    real(dp) :: zdotu
+    complex(dp) :: zdotu
     c = 0.d0
     if(a%n_size /= b%n_size) then
-      write(*,'(a)') 'Error in InnerProduct'
-      stop
+      write(error_unit,'(a)') 'Error in InnerProduct'
+      stop 1
     end if
     n = a%n_size
     if(n < 1) return
@@ -180,11 +177,12 @@ contains
     logical, intent(in), optional :: binary
     logical :: bin
     integer(kp) :: n, i, unt
-    if(present(iunit)) then; unt = iunit
-    else; unt = 6; end if
+    if(this%n_size < 1) return
+    unt = 6
+    if(present(iunit)) unt = iunit
 
-    if(present(binary)) then; bin = binary
-    else; bin = .false.; end if
+    bin = .false.
+    if(present(binary)) bin = binary
 
     if(bin) then
       write(unt) this%v
@@ -206,18 +204,23 @@ contains
   end subroutine VectorPrint
 
   subroutine GetRandomVector(v, n, dist)
-    ! idist = = 1:  real and imaginary parts each uniform (0,1)
-    ! idist = = 2:  real and imaginary parts each uniform (-1,1)
-    ! idist = = 3:  real and imaginary parts each normal (0,1)
-    ! idist = = 4:  uniformly distributed on the disc abs(z) < 1
-    ! idist = = 5:  uniformly distributed on the circle abs(z) = 1
+    ! idist = 1:  real and imaginary parts each uniform (0,1)
+    ! idist = 2:  real and imaginary parts each uniform (-1,1)
+    ! idist = 3:  real and imaginary parts each normal (0,1)
+    ! idist = 4:  uniformly distributed on the disc abs(z) < 1
+    ! idist = 5:  uniformly distributed on the circle abs(z) = 1
     class(CVec), intent(inout) :: v
     integer(kp), intent(in) :: n
     integer(kp), intent(in), optional :: dist
-    integer(kp) :: idist = 4
-    if(n < 1) return
-    if(present(dist)) idist = dist
+    integer(kp) :: idist
     call v%ini(n)
+    if(n < 1) return
+    idist = 4
+    if(present(dist)) idist = dist
+    if(idist < 1 .or. idist > 5) then
+      write(error_unit,'(a)') 'Error in GetRandomVector: invalid distribution'
+      stop 1
+    end if
     call zlarnv(idist, iseed, n, v%v)
   end subroutine GetRandomVector
 
@@ -226,8 +229,15 @@ contains
     type(CVec) :: r
     integer(kp), intent(in) :: n1, n2
     integer(kp) :: n
+    if(n2 < n1) then
+      call r%ini(0)
+      return
+    end if
+    if(n1 < 1 .or. n2 > this%n_size) then
+      write(error_unit,'(a)') 'Error in vector block: index out of bounds'
+      stop 1
+    end if
     n = n2 - n1 + 1
-    if(n < 1) return
     call r%ini(n)
     r%v(:) = this%v(n1:n2)
   end function block_cvec

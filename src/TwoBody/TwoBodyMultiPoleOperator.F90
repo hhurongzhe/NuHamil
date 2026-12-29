@@ -591,7 +591,8 @@ contains
       call gauss_legendre(abs(pwd%cm_mom_array(icm_bra)%pp-pwd%Q), pwd%cm_mom_array(icm_bra)%pp+pwd%Q, &
         & kcm_mesh, wcm_mesh, NMesh)
       tmp1d(:) = 0.d0
-      call sp%init([k], [pwd%NMesh_cm], pwd%cm_mom_array(icm_bra)%p, tmp1d, extrapolation=extrap_near_edge)
+      call sp%init([k], [pwd%NMesh_cm], pwd%cm_mom_array(icm_bra)%p, tmp1d, &
+          & extrapolation=extrap_near_edge, skip_solve=.true.)
       Bcm = sp%Get_Bmatrix(1,kcm_mesh)
       call sp%fin()
       radial_cm2(:,:) = 0.d0
@@ -633,9 +634,10 @@ contains
     call gauss_legendre(krelmin, krelmax, krel_mesh, wrel_mesh, NMesh)
     tmp1d(:) = 0.d0
     call sp%init([k,k,k], [pwd%NMesh_rel, pwd%NMesh_cm, pwd%NMesh_rel], &
-      & [pwd%rel_mom_array, pwd%cm_mom_array(:)%pp, pwd%rel_mom_array], tmp1d, extrapolation=extrap_near_edge)
-    Bcm = sp%Get_Bmatrix(1,kcm_mesh)
-    Brel = sp%Get_Bmatrix(2,krel_mesh)
+      & [pwd%rel_mom_array, pwd%cm_mom_array(:)%pp, pwd%rel_mom_array], tmp1d, &
+      & extrapolation=extrap_near_edge, skip_solve=.true.)
+    Bcm = sp%Get_Bmatrix(2,kcm_mesh)
+    Brel = sp%Get_Bmatrix(1,krel_mesh)
     call sp%fin()
 
     radial_cm1(:,:) = 0.d0
@@ -1104,9 +1106,9 @@ contains
               do nq = 1, NQMesh
                 fz = 0.d0
                 if(lam2==0) fz=2.d0
+                if(freg%reg_local) fz = fz * regulator_function(QMesh(nq))
                 integral = integral + fz * WQMesh(nq) * QMesh(nq) * &
                     & Yfunc(prel_bra, lrel_bra, prel_ket, lrel_ket, QMesh(nq), lam1)
-                if(freg%reg_local) integral = integral * regulator_function(QMesh(nq))
               end do
               PWD%fq_unit%lrels(lrel_bra,lrel_ket)%lam1(lam1)%lam2(lam2)%v(ibra,iket) = integral
             end do
@@ -1158,12 +1160,12 @@ contains
                     fz1 = fz1 + WZmesh(nz) * legendre_polynomial(lam2,ZMesh(nz)) * func_q1(Q, QMesh(nq), ZMesh(nz), [k1,k2])
                     fz2 = fz2 + WZmesh(nz) * legendre_polynomial(lam2,ZMesh(nz)) * func_q2(Q, QMesh(nq), ZMesh(nz), [k1,k2])
                   end do
+                  if(freg%reg_local) fz1 = fz1 * regulator_function(QMesh(nq))
+                  if(freg%reg_local) fz2 = fz2 * regulator_function(QMesh(nq))
                   integral1 = integral1 + fz1 * WQMesh(nq) * QMesh(nq) * &
                       & Yfunc(prel_bra, lrel_bra, prel_ket, lrel_ket, QMesh(nq), lam1)
                   integral2 = integral2 + fz2 * WQMesh(nq) * QMesh(nq) * &
                       & Yfunc(prel_bra, lrel_bra, prel_ket, lrel_ket, QMesh(nq), lam1)
-                  if(freg%reg_local) integral1 = integral1 * regulator_function(QMesh(nq))
-                  if(freg%reg_local) integral2 = integral2 * regulator_function(QMesh(nq))
                 end do
                 PWD%f_ope_q1%args(k1,k2,1)%lrels(lrel_bra,lrel_ket)%lam1(lam1)%lam2(lam2)%v(ibra,iket) = integral1
                 PWD%f_ope_q2%args(k1,k2,1)%lrels(lrel_bra,lrel_ket)%lam1(lam1)%lam2(lam2)%v(ibra,iket) = integral2
@@ -1211,9 +1213,9 @@ contains
                       fz1 = fz1 + WZmesh(nz) * legendre_polynomial(lam2,ZMesh(nz)) * &
                           & func_pif(Q, QMesh(nq), ZMesh(nz), [k1,k2])
                     end do
+                    if(freg%reg_local) fz1 = fz1 * regulator_function(QMesh(nq))
                     integral1 = integral1 + fz1 * WQMesh(nq) * QMesh(nq) * &
                         & Yfunc(prel_bra, lrel_bra, prel_ket, lrel_ket, QMesh(nq), lam1)
-                    if(freg%reg_local) integral1 = integral1 * regulator_function(QMesh(nq))
                   end do
                   PWD%f_pif%args(k1,k2,1)%lrels(lrel_bra,lrel_ket)%lam1(lam1)%lam2(lam2)%v(ibra,iket) = integral1
                 end do
